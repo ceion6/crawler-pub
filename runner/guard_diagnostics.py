@@ -6,6 +6,8 @@ from collections import Counter
 from urllib.parse import urlparse
 
 
+PLATFORM_REFERENCE = 'cdn-cgi/challenge-platform/'
+
 # Keep this ordered list aligned with the raw-marker branch of the page guard.
 RAW_CHALLENGE_MARKERS = (
     ('cf-challenge', 'cf_challenge'),
@@ -16,7 +18,7 @@ RAW_CHALLENGE_MARKERS = (
     ('please enable cookies', 'enable_cookies'),
     ('captcha challenge', 'captcha_challenge'),
     ('verify the captcha', 'verify_captcha'),
-    ('cdn-cgi/challenge-platform/', 'challenge_platform'),
+    (PLATFORM_REFERENCE, 'challenge_platform'),
 )
 
 _SCRIPT_TAG = re.compile(r'</?script\b[^>]*>', re.IGNORECASE)
@@ -48,6 +50,12 @@ def _raw_marker_location(html: str, marker: str) -> str:
             return 'document'
         position = html.find(marker, position + len(marker))
     return 'script'
+
+
+def has_script_only_platform_reference(html: str) -> bool:
+    lowered = html.casefold()
+    return (PLATFORM_REFERENCE in lowered and '/orchestrate/' not in lowered
+            and _raw_marker_location(lowered, PLATFORM_REFERENCE) == 'script')
 
 
 def _category_and_location(html: str):

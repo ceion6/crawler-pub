@@ -32,6 +32,74 @@ def test_http_200_challenge_or_short_page_is_not_trusted_out_of_stock(html, reas
     evaluate.assert_not_called()
 
 
+_DELIVERED_PRODUCT = (
+    '<main class="product"><h1>Sample</h1><span class="price">$12.50</span>'
+    '<button>Add to cart</button></main>'
+    '<script type="application/ld+json">{"@type":"Product","name":"Sample"}</script>'
+)
+_PAGE_SCRIPT = '<script src="/cdn-cgi/challenge-platform/scripts/jsd/main.js"></script>'
+
+
+class ShopStrategy:
+    def requires_selenium(self):
+        return False
+
+    def get_request_headers(self):
+        return {}
+
+    def is_page_complete(self, soup, url, text):
+        return soup.select_one('main.product button') is not None
+
+    def check_stock(self, soup, url, text):
+        return True
+
+    def extract_price(self, soup, url, task):
+        return '$12.50'
+
+
+@pytest.mark.parametrize('host', ['www.cgarsltd.co.uk', 'www.gqtobaccos.com'])
+def test_complete_delivered_product_can_contain_a_passive_site_script(host):
+    url = f'https://{host}/products/sample'
+    response = html_response(_DELIVERED_PRODUCT + _PAGE_SCRIPT)
+    strategy = ShopStrategy()
+    with patch('runner.main._build_http_client', return_value=Mock()), \
+            patch('runner.main._request_once', return_value=response), \
+            patch.object(main.STRATEGY_RUNTIME, '_get_strategy', return_value=strategy):
+        result = main.crawl_one({'url': url})
+    assert result['fetch_ok'] is True
+    assert result['in_stock'] is True
+    assert result['price'] == '$12.50'
+    assert result['price_observed_at'] == result['observed_at']
+
+
+@pytest.mark.parametrize('host,html,headers,reason', [
+    ('www.cgarsltd.co.uk', _DELIVERED_PRODUCT + _PAGE_SCRIPT,
+     {'CF-Mitigated': 'challenge'}, 'suspicious_page'),
+    ('www.gqtobaccos.com', _DELIVERED_PRODUCT + _PAGE_SCRIPT + '<title>Just a moment</title>',
+     {}, 'suspicious_page'),
+    ('www.cgarsltd.co.uk', _DELIVERED_PRODUCT +
+     '<script src="/cdn-cgi/challenge-platform/h/g/orchestrate/chl_page/v1"></script>',
+     {}, 'suspicious_page'),
+    ('www.gqtobaccos.com', _DELIVERED_PRODUCT + '<div data-src="/cdn-cgi/challenge-platform/t">Blocked</div>',
+     {}, 'suspicious_page'),
+    ('www.cgarsltd.co.uk', '<h1>Service unavailable</h1>' + _PAGE_SCRIPT + 'x' * 2200,
+     {}, 'incomplete_product_page'),
+    ('www.gqtobaccos.com', _DELIVERED_PRODUCT.replace('<button>Add to cart</button>', '') + _PAGE_SCRIPT,
+     {}, 'page_too_short'),
+    ('elsewhere.test', _DELIVERED_PRODUCT + _PAGE_SCRIPT, {}, 'suspicious_page'),
+])
+def test_challenges_and_incomplete_pages_never_use_the_product_path(host, html, headers, reason):
+    response = html_response(html)
+    response.headers = headers
+    with patch('runner.main._build_http_client', return_value=Mock()), \
+            patch('runner.main._request_once', return_value=response), \
+            patch.object(main.STRATEGY_RUNTIME, '_get_strategy', return_value=ShopStrategy()):
+        result = main.crawl_one({'url': f'https://{host}/products/sample'})
+    assert result['fetch_ok'] is False
+    assert result['reason'] == reason
+    assert 'observed_at' not in result
+
+
 def test_short_complete_product_page_reaches_strategy():
     task = {'url': 'https://example.test/products/sample'}
     html = '<main class="product"><h1>Sample</h1><span class="price">$12.50</span><button>Add to cart</button></main>'

@@ -61,6 +61,32 @@ def _unverified_stockout_reason(soup: BeautifulSoup) -> str:
     return 'missing_stock_evidence'
 
 
+def _is_product_schema(node) -> bool:
+    if isinstance(node, list):
+        return any(_is_product_schema(item) for item in node)
+    if not isinstance(node, dict):
+        return False
+    kind = node.get('@type')
+    return (kind == 'Product' or isinstance(kind, list) and 'Product' in kind
+            or _is_product_schema(node.get('@graph')))
+
+
+def _has_product_document(soup: BeautifulSoup) -> bool:
+    heading = soup.find('h1')
+    if heading is None or not heading.get_text(strip=True) or heading.find_parent(['template', 'noscript']):
+        return False
+    if soup.select_one('[itemtype$="/Product"]') is not None:
+        return True
+    for script in soup.select('script[type="application/ld+json"]'):
+        try:
+            data = json.loads(script.string or '')
+        except (ValueError, RecursionError):
+            continue
+        if _is_product_schema(data):
+            return True
+    return False
+
+
 class StrategyRuntime:
     def __init__(self):
         self._registry = None
@@ -141,7 +167,7 @@ class StrategyRuntime:
             return {}
         return headers if isinstance(headers, dict) else {}
 
-    def evaluate(self, task: Dict, html: str) -> Dict:
+    def evaluate(self, task: Dict, html: str, *, require_product_document=False) -> Dict:
         strategy = self._get_strategy(task)
         if strategy is None:
             return {}
@@ -154,6 +180,9 @@ class StrategyRuntime:
 
         soup = BeautifulSoup(html, 'lxml')
         text_content = soup.get_text(' ', strip=True).lower()
+        if require_product_document and (not _has_specific_completeness_check(strategy)
+                                         or not _has_product_document(soup)):
+            return {'fetch_ok': False, 'in_stock': False, 'price': '', 'reason': 'incomplete_product_page'}
         page_complete = getattr(strategy, 'is_page_complete', None)
         if callable(page_complete):
             try:

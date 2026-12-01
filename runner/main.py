@@ -21,7 +21,9 @@ from Crypto.Cipher import AES
 
 from runner.report_client import report_results
 from runner import http_client
-from runner.guard_diagnostics import GuardDiagnostics, RAW_CHALLENGE_MARKERS
+from runner.guard_diagnostics import (
+    GuardDiagnostics, PLATFORM_REFERENCE, RAW_CHALLENGE_MARKERS, has_script_only_platform_reference,
+)
 from runner.host_gate import (
     DEFAULT_HOST_POLICY_OVERRIDES, HostCooldown, HostGate, HostPolicy,
     TRANSIENT_STATUS_CODES, _build_host_gates, _compute_retry_delay,
@@ -400,9 +402,10 @@ def _crawl_pipemoment_via_product_json(
     )
 
 
-def _html_guard_reason(html: str) -> str:
+def _html_guard_reason(html: str, *, script_only_platform_reference=False) -> str:
     lowered = html.casefold()
-    if any(marker in lowered for marker, _ in RAW_CHALLENGE_MARKERS):
+    if any(marker in lowered for marker, _ in RAW_CHALLENGE_MARKERS
+           if not script_only_platform_reference or marker != PLATFORM_REFERENCE):
         return 'suspicious_page'
 
     title = re.search(r'<title[^>]*>([^<]*)</title>', lowered)
@@ -619,14 +622,30 @@ def _crawl_one_with_gate(
                         'reason': f'http_{response.status_code}',
                     }
                 html = response.text
-                guard_reason = _html_guard_reason(html)
+                headers = getattr(response, 'headers', None) or {}
+                mitigation = headers.get('cf-mitigated') or headers.get('CF-Mitigated')
+                challenged = str(mitigation or '').casefold() == 'challenge'
+                # These shops have returned complete product documents with an injected script.
+                # Actual challenge responses and explicit challenge markup still fail closed.
+                verify_document = (not challenged and host.removeprefix('www.') in
+                                   {'cgarsltd.co.uk', 'gqtobaccos.com'}
+                                   and has_script_only_platform_reference(html))
+                guard_reason = ('suspicious_page' if challenged else
+                                _html_guard_reason(html, script_only_platform_reference=verify_document))
                 if guard_reason:
                     if guard_reason == 'suspicious_page':
                         _guard_diagnostics.record(url, html)
                     return {'url': url, 'fetch_ok': False, 'in_stock': False,
                             'price': '', 'reason': guard_reason}
                 observed_at = _utc_observation_time()
-                result = STRATEGY_RUNTIME.evaluate(task, html)
+                if verify_document:
+                    result = STRATEGY_RUNTIME.evaluate(task, html, require_product_document=True)
+                    if not result or not result.get('fetch_ok'):
+                        _guard_diagnostics.record(url, html)
+                        return {'url': url, 'fetch_ok': False, 'in_stock': False, 'price': '',
+                                'reason': (result or {}).get('reason') or 'incomplete_product_page'}
+                else:
+                    result = STRATEGY_RUNTIME.evaluate(task, html)
                 if not result:
                     text = BeautifulSoup(html, 'lxml').get_text(' ', strip=True)
                     result = {**generic_stock_result(text), 'price': _extract_price(text)}
