@@ -21,6 +21,7 @@ from Crypto.Cipher import AES
 
 from runner.report_client import report_results
 from runner import http_client
+from runner.guard_diagnostics import GuardDiagnostics, RAW_CHALLENGE_MARKERS
 from runner.host_gate import (
     DEFAULT_HOST_POLICY_OVERRIDES, HostCooldown, HostGate, HostPolicy,
     TRANSIENT_STATUS_CODES, _build_host_gates, _compute_retry_delay,
@@ -39,6 +40,7 @@ from runner.task_client import pull_task_page
 
 PRICE_PATTERN = re.compile(r'([$€£]\s?\d+(?:[.,]\d{2})?)')
 STRATEGY_RUNTIME = StrategyRuntime()
+_guard_diagnostics = GuardDiagnostics()
 VALID_TIERS = ('low', 'high')
 VALID_SOURCE_MODES = ('all', 'subscription', 'baseline', 'catalog')
 VALID_RESULT_MODES = ('subscription', 'catalog')
@@ -400,12 +402,7 @@ def _crawl_pipemoment_via_product_json(
 
 def _html_guard_reason(html: str) -> str:
     lowered = html.casefold()
-    challenge_markers = (
-        'cf-challenge', 'cf_chl_', 'attention required', 'verify you are human',
-        'access denied', 'please enable cookies', 'captcha challenge',
-        'verify the captcha', 'cdn-cgi/challenge-platform/',
-    )
-    if any(marker in lowered for marker in challenge_markers):
+    if any(marker in lowered for marker, _ in RAW_CHALLENGE_MARKERS):
         return 'suspicious_page'
 
     title = re.search(r'<title[^>]*>([^<]*)</title>', lowered)
@@ -624,6 +621,8 @@ def _crawl_one_with_gate(
                 html = response.text
                 guard_reason = _html_guard_reason(html)
                 if guard_reason:
+                    if guard_reason == 'suspicious_page':
+                        _guard_diagnostics.record(url, html)
                     return {'url': url, 'fetch_ok': False, 'in_stock': False,
                             'price': '', 'reason': guard_reason}
                 observed_at = _utc_observation_time()
@@ -845,6 +844,8 @@ def _process_task_page(run_id: str, tier: str, config: RunConfig, page_index: in
         }
 
     results = crawl_all(filtered_tasks, max_workers=config.max_workers, host_gates=config.host_gates)
+    for detail in _guard_diagnostics.drain_lines():
+        warn(f'页HTTP200守卫诊断 run_id={run_id} tier={tier} page={page_index} {detail}')
     summary = _summarize_results(results)
     reason_counts, host_counts = _summarize_issues(results)
     reportable_results = [row for row in results if not _is_skip_result(row)]
@@ -915,6 +916,7 @@ def _check_run_health(totals: Dict[str, int], reason_counts: Counter,
 def main() -> None:
     config = _load_run_config()
     run_id = datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')
+    _guard_diagnostics.clear()
 
     start = time.time()
     STRATEGY_RUNTIME.load()
