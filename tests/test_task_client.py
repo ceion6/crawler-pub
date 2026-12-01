@@ -42,6 +42,19 @@ class TaskClientTests(unittest.TestCase):
                     with self.assertRaisesRegex(RuntimeError, '拉取任务响应无效'):
                         task_client.pull_task_page(tier='low', limit=20)
 
+    def test_existing_targets_are_returned_with_warning_if_refresh_cannot_read_legacy_snapshot(self):
+        url = 'https://example.test/products/existing'
+        with patch.dict('os.environ', {'MONITOR_API_BASE_URL': 'https://example.test'}, clear=False), \
+                patch('runner.task_client.signed_post') as post, patch('runner.task_client.warn') as warn:
+            post.return_value.json.return_value = {
+                'status': 'ok', 'tasks': [{'url': url}], 'refresh_status': 'previous_targets',
+            }
+
+            page = task_client.pull_task_page(tier='low', limit=20, refresh=True)
+
+        self.assertEqual(page['tasks'], [{'url': url}])
+        warn.assert_called_once()
+
     def test_pull_task_page_rejects_invalid_json(self):
         response = Mock()
         response.json.side_effect = ValueError('invalid JSON')

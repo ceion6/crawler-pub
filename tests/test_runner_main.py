@@ -439,7 +439,7 @@ class RunnerMainTests(unittest.TestCase):
         self.assertTrue(result['fetch_ok'])
         self.assertEqual(result['price'], '$12.90')
 
-    def test_crawl_one_falls_back_to_pipemoment_ucp_and_matches_brand_prefix(self):
+    def test_crawl_one_falls_back_to_pipemoment_ucp_without_trusting_brand_prefix(self):
         task = {'url': 'https://pipemoment.com/en/products/salty-dogs-50g'}
         json_response = Mock(status_code=404, headers={})
         ucp_response = Mock(status_code=200, headers={})
@@ -469,10 +469,54 @@ class RunnerMainTests(unittest.TestCase):
         self.assertEqual(curl_post_mock.call_args.args[0], main.PIPEMOMENT_UCP_ENDPOINT)
         request_payload = curl_post_mock.call_args.kwargs['json']
         self.assertEqual(request_payload['params']['arguments']['catalog']['pagination']['limit'], 50)
-        self.assertTrue(result['fetch_ok'])
+        self.assertFalse(result['fetch_ok'])
         self.assertFalse(result['in_stock'])
+        self.assertEqual(result['price'], '')
+        self.assertEqual(result['reason'], 'pipemoment_product_missing')
+        self.assertNotIn('observed_at', result)
+
+    def test_ucp_suffix_alias_requires_matching_stable_variant_id(self):
+        task = {'url': 'https://pipemoment.com/en/products/salty-dogs-50g?variant=123'}
+        response = Mock(status_code=200, headers={})
+        response.json.return_value = {'result': {'structuredContent': {'products': [{
+            'handle': 'dtm-salty-dogs-50g',
+            'variants': [{'id': 'gid://shopify/ProductVariant/123',
+                          'availability': {'available': True},
+                          'price': {'amount': 1700, 'currency': 'USD'}}],
+        }]}}}
+
+        with patch('runner.main.requests.get', return_value=Mock(status_code=404, headers={})), \
+                patch('runner.main.curl_requests.post', return_value=response):
+            result = main.crawl_one(task)
+
+        self.assertTrue(result['fetch_ok'])
+        self.assertTrue(result['in_stock'])
         self.assertEqual(result['price'], '$17.00')
-        self.assertEqual(result['reason'], '')
+        self.assertEqual(result['price_observed_at'], result['observed_at'])
+
+    def test_ucp_suffix_alias_rejects_conflicting_or_partial_variant_ids(self):
+        task = {'url': 'https://pipemoment.com/en/products/salty-dogs-50g?variant=123'}
+        cases = [
+            [('brand-a-salty-dogs-50g', 123), ('brand-b-salty-dogs-50g', 123)],
+            [('brand-a-salty-dogs-50g', 1234)],
+            [('brand-a-salty-dogs-50g', 123), ('unrelated', 123)],
+        ]
+        for candidates in cases:
+            with self.subTest(candidates=candidates):
+                products = [{
+                    'handle': handle,
+                    'variants': [{'id': variant_id, 'availability': {'available': True},
+                                  'price': {'amount': 1700, 'currency': 'USD'}}],
+                } for handle, variant_id in candidates]
+                response = Mock(status_code=200, headers={})
+                response.json.return_value = {'result': {'structuredContent': {'products': products}}}
+                with patch('runner.main.curl_requests.post', return_value=response):
+                    result = main._crawl_shopify_via_ucp(task['url'], main.PIPEMOMENT_UCP_ENDPOINT,
+                                                        'pipemoment')
+                self.assertFalse(result['fetch_ok'])
+                self.assertEqual(result['reason'], 'pipemoment_product_missing')
+                self.assertEqual(result['price'], '')
+                self.assertNotIn('observed_at', result)
 
     def test_decrypt_pipeuncle_payload_uses_known_aes_key(self):
         payload = json.dumps({'totalStock': 2, 'sellPrice': 20.15}).encode('utf-8')

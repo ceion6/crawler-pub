@@ -1,5 +1,6 @@
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from threading import Event
 from unittest.mock import Mock, patch
 
 from runner import main
@@ -20,6 +21,47 @@ def response(products, status=200):
 class ShopifyCatalogTests(unittest.TestCase):
     def setUp(self):
         main._shopify_catalog_cache.clear()
+        main._shopify_catalog_locks.clear()
+
+    def test_different_endpoints_can_load_in_parallel(self):
+        first_entered = Event()
+        release_first = Event()
+        second_entered = Event()
+
+        def get(url, **kwargs):
+            if '4noggins.com' in url:
+                first_entered.set()
+                release_first.wait(10)
+                return response([product('first')])
+            second_entered.set()
+            return response([product('second')])
+
+        with patch('runner.main.requests.get', side_effect=get) as request:
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                first = pool.submit(main.crawl_one, {'url': 'https://4noggins.com/products/first'})
+                self.assertTrue(first_entered.wait(3))
+                second = pool.submit(main.crawl_one, {'url': 'https://70cigars.com/products/second'})
+                try:
+                    self.assertTrue(second_entered.wait(3), 'another endpoint waited for the first catalog')
+                finally:
+                    release_first.set()
+                results = [first.result(), second.result()]
+
+        self.assertEqual(request.call_count, 2)
+        self.assertTrue(all(result['fetch_ok'] for result in results))
+        self.assertEqual(len(main._shopify_catalog_cache), 2)
+
+    def test_locales_use_separate_catalogs_and_reuse_each_one(self):
+        urls = [
+            'https://tobaccolifestyle.com/en/products/sample',
+            'https://tobaccolifestyle.com/zh/products/sample',
+        ]
+        with patch('runner.main.requests.get', return_value=response([product('sample')])) as request:
+            results = [main.crawl_one({'url': url}) for url in (*urls, urls[0])]
+
+        self.assertEqual(request.call_count, 2)
+        self.assertTrue(all(result['fetch_ok'] for result in results))
+        self.assertEqual(len(main._shopify_catalog_cache), 2)
 
     def test_catalog_is_loaded_once_across_tasks_and_pages(self):
         first_page = [product(f'blend-{i}') for i in range(250)]

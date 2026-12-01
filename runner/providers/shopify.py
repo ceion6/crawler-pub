@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 import re
+import threading
 import time
 from typing import Dict, Optional, Tuple
 from urllib.parse import parse_qs, unquote, urlparse
@@ -14,12 +15,25 @@ from runner.host_gate import HostGate, HostPolicy
 from runner.observations import JsonObservation
 
 
+def _shopify_variant_id(value) -> str:
+    """Accept only a complete numeric Shopify variant ID or its canonical GID."""
+    text = str(value)
+    prefix = 'gid://shopify/ProductVariant/'
+    if text.startswith(prefix):
+        text = text[len(prefix):]
+    return text if text.isascii() and text.isdigit() else ''
+
+
 def _load_shopify_catalog(ctx,
     endpoint: str, gate: Optional[HostGate], policy: HostPolicy
 ) -> Tuple[Optional[Dict[str, JsonObservation]], str]:
     # Keep both successful catalogs and failures for this run. A blocked feed
     # must not be requested again for every product or every task page.
-    with ctx._shopify_catalog_lock:
+    with ctx._shopify_catalog_locks_guard:
+        endpoint_lock = ctx._shopify_catalog_locks.get(endpoint)
+        if endpoint_lock is None:
+            endpoint_lock = ctx._shopify_catalog_locks[endpoint] = threading.Lock()
+    with endpoint_lock:
         if endpoint in ctx._shopify_catalog_cache:
             return ctx._shopify_catalog_cache[endpoint]
         catalog: Dict[str, JsonObservation] = {}
@@ -239,23 +253,31 @@ def _crawl_shopify_via_ucp(ctx,
     if not isinstance(products, list):
         return {'url': url, 'fetch_ok': False, 'in_stock': False, 'price': '',
                 'reason': f'{reason_prefix}_ucp_products_invalid'}
+    requested_variant = (parse_qs(urlparse(url).query).get('variant') or [''])[0]
+    requested_id = _shopify_variant_id(requested_variant) if requested_variant else ''
     product = next(
         (item for item in products if isinstance(item, dict) and item.get('handle') == handle),
         None,
     )
     if product is None:
-        alias_products = [
-            item
-            for item in products
-            if isinstance(item, dict)
-            and isinstance(item.get('handle'), str)
-            and (
-                item['handle'].endswith(f'-{handle}')
-                or handle.endswith(f'-{item["handle"]}')
-            )
-        ]
-        if len(alias_products) == 1:
-            product = alias_products[0]
+        # A similar slug is not product identity. Only an explicit stable
+        # variant ID can establish a unique alias among the UCP candidates.
+        alias_matches = []
+        if requested_id:
+            for candidate in products:
+                if not isinstance(candidate, dict) or not isinstance(candidate.get('handle'), str):
+                    continue
+                candidate_variants = candidate.get('variants')
+                if not isinstance(candidate_variants, list):
+                    continue
+                alias_matches.extend(candidate for variant in candidate_variants
+                                     if isinstance(variant, dict)
+                                     and _shopify_variant_id(variant.get('id')) == requested_id)
+        if len(alias_matches) == 1:
+            candidate = alias_matches[0]
+            candidate_handle = candidate['handle']
+            if candidate_handle.endswith(f'-{handle}') or handle.endswith(f'-{candidate_handle}'):
+                product = candidate
     if product is None:
         return {
             'url': url,
@@ -269,11 +291,10 @@ def _crawl_shopify_via_ucp(ctx,
     if not isinstance(variants, list) or not variants or not all(isinstance(variant, dict) for variant in variants):
         return {'url': url, 'fetch_ok': False, 'in_stock': False, 'price': '',
                 'reason': f'{reason_prefix}_ucp_variants_missing'}
-    requested_variant = (parse_qs(urlparse(url).query).get('variant') or [''])[0]
     if requested_variant:
         # Shopify may return a numeric ID or a GraphQL ProductVariant global ID.
         variants = [variant for variant in variants
-                    if str(variant.get('id', '')).rsplit('/', 1)[-1] == requested_variant]
+                    if requested_id and _shopify_variant_id(variant.get('id')) == requested_id]
         if len(variants) != 1:
             return {'url': url, 'fetch_ok': False, 'in_stock': False, 'price': '',
                     'reason': f'{reason_prefix}_ucp_variant_missing'}

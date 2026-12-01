@@ -2,6 +2,7 @@ import os
 from typing import Dict, List, Optional
 
 from runner.auth_client import signed_post
+from runner.safe_logger import warn
 
 
 def pull_task_page(
@@ -40,6 +41,8 @@ def pull_task_page(
         raise RuntimeError('拉取任务响应无效：任务列表格式错误')
     if after_url is not None and 'next_after_url' in page:
         _validate_cursor_page(tasks, limit, after_url, page['next_after_url'])
+    if page.get('refresh_status') == 'previous_targets':
+        warn('旧库存快照无法读取，本次使用上一次同步的任务目标')
     return page
 
 

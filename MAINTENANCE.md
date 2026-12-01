@@ -40,12 +40,16 @@ Task pulls use URL cursors when the first response includes a cursor field.
 The whole run uses offsets if the first response comes from an older server.
 An established cursor must keep advancing until the final page.
 
-4N and 70 use their public tobacco collection feeds. All pages are loaded once
-and reused across threads and task pages. Requested variant IDs determine stock
-and price. Missing catalog handles retain the existing UCP lookup. Incomplete
-or blocked catalogs stay failed for the current run rather than causing one
-request per product; the next scheduled process tries again. No catalog or
-private task data is committed to this repository.
+4N, 70, HH and TL use their public tobacco collection feeds. Threads share
+one load per catalog endpoint and locale. Different catalogs can load in
+parallel. Catalog failures are cached for the run. Requested variant IDs
+determine stock and price. A missing handle can use the UCP lookup. A
+similar handle returned by UCP requires a unique matching variant ID from
+the listing URL. The repository contains no catalog or private task data.
+
+The daily workflow uses a single job definition. Each scheduled time runs
+its assigned shard. A manual run can select one shard or all three. When
+running all three, only shard 0 requests a target refresh.
 
 Successful HTTP observations carry `observed_at` from response receipt.
 Cached products keep the timestamp of their source page.
