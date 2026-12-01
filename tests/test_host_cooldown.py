@@ -12,7 +12,7 @@ def config():
 
 def response(status=200, retry_after=None):
     return Mock(status_code=status, headers=({'Retry-After': retry_after} if retry_after else {}),
-                text='<html>Add to cart $12.50</html>')
+                text='<html>Add to cart $12.50</html><!--' + 'x' * 2000 + '-->')
 
 
 def test_long_retry_after_suppresses_same_host_across_pages_and_not_other_hosts():

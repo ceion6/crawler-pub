@@ -1,0 +1,253 @@
+from unittest.mock import Mock, patch
+
+import pytest
+from curl_cffi.requests.errors import RequestsError as CurlRequestsError
+
+from runner import main
+
+
+def html_response(html):
+    return Mock(status_code=200, text=html, headers={})
+
+
+@pytest.mark.parametrize('html,reason', [
+    ('<html><body>Access denied</body></html>', 'suspicious_page'),
+    ('<main class="product">$12.50 Add to cart</main><p>Access denied</p>', 'suspicious_page'),
+    ('<html><title>Attention Required</title><body>' + 'x' * 2100 + '</body></html>', 'suspicious_page'),
+    ('<html><body><div id="cf-challenge">' + 'x' * 2100 + '</div></body></html>', 'suspicious_page'),
+    ('<html><title>Captcha Required</title><body>' + 'x' * 2100 + '</body></html>', 'suspicious_page'),
+    ('<html><title>Just a moment...</title><body>' + 'x' * 2100 + '</body></html>', 'suspicious_page'),
+    ('<html><body>Please complete captcha to proceed ' + 'x' * 2100 + '</body></html>', 'suspicious_page'),
+    ('<html><body>Checking your browser before accessing this site ' + 'x' * 2100 + '</body></html>', 'suspicious_page'),
+])
+def test_http_200_challenge_or_short_page_is_not_trusted_out_of_stock(html, reason):
+    task = {'url': 'https://example.test/products/sample'}
+    with patch('runner.main._build_http_client', return_value=Mock()), \
+            patch('runner.main._request_once', return_value=html_response(html)), \
+            patch.object(main.STRATEGY_RUNTIME, 'requires_selenium', return_value=False), \
+            patch.object(main.STRATEGY_RUNTIME, 'evaluate') as evaluate:
+        result = main.crawl_one(task)
+    assert result == {'url': task['url'], 'fetch_ok': False, 'in_stock': False,
+                      'price': '', 'reason': reason}
+    evaluate.assert_not_called()
+
+
+def test_short_complete_product_page_reaches_strategy():
+    task = {'url': 'https://example.test/products/sample'}
+    html = '<main class="product"><h1>Sample</h1><span class="price">$12.50</span><button>Add to cart</button></main>'
+    with patch('runner.main._build_http_client', return_value=Mock()), \
+            patch('runner.main._request_once', return_value=html_response(html)), \
+            patch.object(main.STRATEGY_RUNTIME, 'requires_selenium', return_value=False), \
+            patch.object(main.STRATEGY_RUNTIME, 'evaluate', return_value={
+                'fetch_ok': True, 'in_stock': True, 'price': '$12.50', 'reason': '',
+            }) as evaluate:
+        result = main.crawl_one(task)
+    evaluate.assert_called_once_with(task, html)
+    assert result['fetch_ok'] is True
+    assert result['in_stock'] is True
+    assert result['observed_at']
+    assert result['price_observed_at'] == result['observed_at']
+
+
+@pytest.mark.parametrize('fetch_ok,price,expected_price_time', [
+    (True, '$12.50', True),
+    (True, '', False),
+    (False, '$12.50', False),
+])
+def test_price_observation_requires_success_and_a_current_price(fetch_ok, price, expected_price_time):
+    task = {'url': 'https://example.test/products/sample', 'price': '$99.00'}
+    observed_at = '2026-12-01T00:00:00Z'
+    crawl_result = {'url': task['url'], 'fetch_ok': fetch_ok, 'in_stock': False,
+                    'price': price, 'reason': '', 'observed_at': observed_at,
+                    'price_observed_at': '2020-01-01T00:00:00Z'}
+    with patch('runner.main._crawl_one_with_gate', return_value=crawl_result):
+        result = main.crawl_one(task)
+    assert result['price'] == price
+    assert result.get('price_observed_at') == (observed_at if expected_price_time else None)
+
+
+def test_task_history_price_is_not_used_when_current_html_has_no_price():
+    task = {'url': 'https://example.test/products/sample', 'price': '$99.00'}
+    html = '<main class="product"><h1>Sample</h1><button>Add to cart</button></main>'
+    with patch('runner.main._build_http_client', return_value=Mock()), \
+            patch('runner.main._request_once', return_value=html_response(html)), \
+            patch.object(main.STRATEGY_RUNTIME, 'requires_selenium', return_value=False), \
+            patch.object(main.STRATEGY_RUNTIME, 'evaluate', return_value={}):
+        result = main.crawl_one(task)
+    assert result['fetch_ok'] is True
+    assert result['price'] == ''
+    assert 'price_observed_at' not in result
+
+
+def test_selenium_success_uses_same_stock_and_price_observation_time():
+    task = {'url': 'https://example.test/products/sample'}
+    observed_at = '2026-12-01T00:00:00Z'
+    with patch.object(main.STRATEGY_RUNTIME, 'requires_selenium', return_value=True), \
+            patch.object(main.STRATEGY_RUNTIME, 'evaluate', return_value={
+                'fetch_ok': True, 'in_stock': True, 'price': '$12.50', 'reason': '',
+            }), patch('runner.main._utc_observation_time', return_value=observed_at):
+        result = main.crawl_one(task)
+    assert result['observed_at'] == observed_at
+    assert result['price_observed_at'] == observed_at
+
+
+def test_task_page_reports_price_with_its_observation_time():
+    task = {'url': 'https://example.test/products/sample'}
+    observed_at = '2026-12-01T00:00:00Z'
+    config = main.RunConfig(
+        tiers=['low'], source_mode='all', result_mode='catalog', page_size=1,
+        max_workers=1, refresh_on_first_pull=False, shard_total=1, shard_index=0,
+    )
+    with patch('runner.main._crawl_one_with_gate', return_value={
+        'url': task['url'], 'fetch_ok': True, 'in_stock': True,
+        'price': '$12.50', 'reason': '', 'observed_at': observed_at,
+    }), patch('runner.main.report_results', return_value={'updated': 1}) as report:
+        main._process_task_page('run-1', 'low', config, 0, 0, [task])
+    sent = report.call_args.kwargs['results'][0]
+    assert sent['price'] == '$12.50'
+    assert sent['observed_at'] == sent['price_observed_at'] == observed_at
+
+
+def test_short_product_fragment_without_stock_evidence_is_rejected():
+    assert main._html_guard_reason('<main class="product"><span class="price">$12.50</span></main>') == 'page_too_short'
+
+
+def test_short_out_of_stock_product_page_is_not_rejected():
+    html = '<main class="product"><h1>Sample</h1><p>Sold out</p></main>'
+    assert main._html_guard_reason(html) == ''
+
+
+def test_product_page_with_captcha_mentioned_in_script_is_not_rejected():
+    html = ('<main class="product"><h1>Sample</h1><span class="price">$12.50</span>'
+            '<button>Add to cart</button></main><script>var captchaEnabled = false;</script>')
+    assert main._html_guard_reason(html) == ''
+
+
+def test_long_partial_page_cannot_report_out_of_stock_via_inherited_default_check():
+    class SiteStrategy:
+        site_identifier = 'example.test'
+
+        def is_page_complete(self, soup, url, text_content):
+            return True
+
+        def requires_selenium(self):
+            return False
+
+        def check_stock(self, soup, url, text_content):
+            return False
+
+        def extract_price(self, soup, url, task=None):
+            return '$12.50'
+
+    class Registry:
+        @staticmethod
+        def get_strategy(url):
+            return SiteStrategy()
+
+    runtime = main.StrategyRuntime()
+    runtime._registry = Registry()
+    task = {'url': 'https://example.test/products/sample'}
+    with patch('runner.main.STRATEGY_RUNTIME', runtime), \
+            patch('runner.main._build_http_client', return_value=Mock()), \
+            patch('runner.main._request_once', return_value=html_response(
+                '<html><body>' + 'x' * 2100 + '</body></html>',
+            )):
+        result = main.crawl_one(task)
+
+    assert result == {'url': task['url'], 'fetch_ok': False, 'in_stock': False,
+                      'price': '', 'reason': 'incomplete_product_page'}
+
+
+def test_curl_cffi_connection_error_retries_with_host_policy():
+    task = {'url': 'https://example.test/products/sample'}
+    policy = main.HostPolicy(max_attempts=2, backoff_base_seconds=1, backoff_cap_seconds=5)
+    response = html_response('<html><body>In stock $12.50</body></html><!--' + 'x' * 2000 + '-->')
+    with patch('runner.main._build_http_client', return_value=Mock()), \
+            patch('runner.main._request_once', side_effect=[CurlRequestsError('temporary'), response]) as request, \
+            patch.object(main.STRATEGY_RUNTIME, 'requires_selenium', return_value=False), \
+            patch.object(main.STRATEGY_RUNTIME, 'evaluate', return_value={}), \
+            patch('runner.main.time.sleep') as sleep:
+        result = main.crawl_one(task, host_policy_overrides={'example.test': policy})
+    assert request.call_count == 2
+    sleep.assert_called_once()
+    assert result['fetch_ok'] is True
+    assert result['in_stock'] is True
+
+
+def test_ucp_uses_host_policy_and_retry_after():
+    url = 'https://tobaccolifestyle.com/products/sample'
+    limited = Mock(status_code=429, headers={'Retry-After': '7'})
+    success = Mock(status_code=200, headers={})
+    success.json.return_value = {'result': {'structuredContent': {'products': [{
+        'handle': 'sample', 'variants': [{
+            'availability': {'available': True}, 'price': {'amount': 1500, 'currency': 'HKD'},
+        }],
+    }]}}}
+    policy = main.HostPolicy(max_attempts=2, backoff_cap_seconds=20)
+    with patch('runner.main.curl_requests.post', side_effect=[limited, success]) as post, \
+            patch('runner.main.time.sleep') as sleep:
+        result = main._crawl_shopify_via_ucp(url, main.TOBACCOLIFESTYLE_UCP_ENDPOINT,
+                                             'tobaccolifestyle', policy=policy)
+    assert post.call_count == 2
+    sleep.assert_called_once_with(7.0)
+    assert result['fetch_ok'] is True
+    assert result['price'] == 'HK$15.00'
+
+
+@pytest.mark.parametrize('url,expected_price,expected_locale', [
+    ('https://www.havahavana.com/products/sample', '£25.00', False),
+    ('https://tobaccolifestyle.com/en/products/sample', 'HK$30.00', True),
+])
+def test_additional_shopify_feeds_use_catalog_with_site_price_rules(url, expected_price, expected_locale):
+    main._shopify_catalog_cache.clear()
+    product = {'handle': 'sample', 'variants': [{'id': 1, 'available': True, 'price': '30.00'}]}
+    response = Mock(status_code=200, headers={})
+    response.json.return_value = {'products': [product]}
+    with patch('runner.main.requests.get', return_value=response) as get, \
+            patch('runner.main.curl_requests.post') as post:
+        first = main.crawl_one({'url': url})
+        second = main.crawl_one({'url': url + '?variant=1'})
+    get.assert_called_once()
+    post.assert_not_called()
+    assert ('/en/collections/' in get.call_args.args[0]) is expected_locale
+    assert first['fetch_ok'] is True
+    assert second['fetch_ok'] is True
+    assert first['price'] == expected_price
+
+
+def test_pipemoment_catalog_paginates_and_keeps_product_observation_time():
+    main._pipemoment_catalog_cache = None
+    first_page = [{'handle': f'blend-{i}', 'variants': [
+        {'id': i, 'available': False, 'price': '10.00'},
+    ]} for i in range(250)]
+    target = {'handle': 'sample', 'variants': [{'id': 500, 'available': True, 'price': '12.50'}]}
+    first = Mock(status_code=200, headers={})
+    first.json.return_value = {'products': first_page}
+    second = Mock(status_code=200, headers={})
+    second.json.return_value = {'products': [target]}
+    with patch('runner.main.requests.get', side_effect=[first, second]) as get, \
+            patch('runner.main._utc_observation_time', side_effect=[
+                '2026-12-01T00:00:00Z', '2026-12-01T00:00:10Z',
+            ]):
+        result = main.crawl_one({'url': 'https://pipemoment.com/en/products/sample'})
+    assert get.call_count == 2
+    assert 'page=2' in get.call_args.args[0]
+    assert result['fetch_ok'] is True
+    assert result['observed_at'] == '2026-12-01T00:00:10Z'
+
+
+def test_pipemoment_failed_catalog_is_cached_for_this_run():
+    main._pipemoment_catalog_cache = None
+    failed = Mock(status_code=403, headers={})
+    with patch('runner.main.requests.get', return_value=failed) as get:
+        assert main._load_pipemoment_catalog() is None
+        assert main._load_pipemoment_catalog() is None
+    get.assert_called_once()
+
+
+def test_pipeuncle_uses_supported_default_tls_profile():
+    response = Mock(status_code=403, headers={})
+    with patch.dict('os.environ', {'MONITOR_HTTP_IMPERSONATE': ''}), \
+            patch('runner.main.curl_requests.get', return_value=response) as get:
+        main._fetch_pipeuncle_via_api('https://www.pipeuncle.com/detail/goods?id=1')
+    assert get.call_args.kwargs['impersonate'] == 'chrome'

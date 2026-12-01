@@ -75,6 +75,7 @@ def test_pipemoment_catalog_reuse_and_direct_product_keep_their_response_times()
 
     assert get.call_count == clock.call_count == 2
     assert [item['observed_at'] for item in [first, detail, reused]] == [catalog_time, detail_time, catalog_time]
+    assert [item['price_observed_at'] for item in [first, detail, reused]] == [catalog_time, detail_time, catalog_time]
     assert [item['price'] for item in [first, detail, reused]] == ['$12.50', '$17.50', '$12.50']
     assert [item['in_stock'] for item in [first, detail, reused]] == [True, False, True]
 

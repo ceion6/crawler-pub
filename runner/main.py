@@ -2,39 +2,42 @@ import base64
 import hashlib
 import os
 import re
+import sys
 import time
 import json
-import random
 import threading
-from collections import Counter
+from collections import Counter, deque
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from email.utils import parsedate_to_datetime
 from typing import Dict, List, Optional, Tuple
 from urllib.parse import parse_qs, urlparse
 
 import cloudscraper
 import requests
 from curl_cffi import requests as curl_requests
-from requests import RequestException
 from bs4 import BeautifulSoup
 from Crypto.Cipher import AES
 
 from runner.report_client import report_results
+from runner import http_client
+from runner.host_gate import (
+    DEFAULT_HOST_POLICY_OVERRIDES, HostCooldown, HostGate, HostPolicy,
+    TRANSIENT_STATUS_CODES, _build_host_gates, _compute_retry_delay,
+    _load_host_policy_overrides, _normalize_host, _resolve_host_policy,
+    _should_retry_exception, _should_retry_status,
+)
+from runner.http_client import (
+    DEFAULT_REQUEST_HEADERS, HOST_IMPERSONATION_FALLBACKS, TLS_IMPERSONATION_HOSTS,
+)
+from runner.observations import JsonObservation
+from runner.providers import pipemoment, shopify
 from runner.safe_logger import error, info, warn
 from runner.strategy_runtime import StrategyRuntime, generic_stock_result
 from runner.task_client import pull_task_page
 
 
-@dataclass(frozen=True)
-class JsonObservation:
-    payload: Dict
-    observed_at: str
-
-
 PRICE_PATTERN = re.compile(r'([$€£]\s?\d+(?:[.,]\d{2})?)')
-TRANSIENT_STATUS_CODES = {408, 425, 429, 500, 502, 503, 504}
 STRATEGY_RUNTIME = StrategyRuntime()
 VALID_TIERS = ('low', 'high')
 VALID_SOURCE_MODES = ('all', 'subscription', 'baseline', 'catalog')
@@ -80,35 +83,8 @@ UCP_AGENT_PROFILE = 'https://youdou.shop/.well-known/ucp'
 # Public response key and API base from the site's current frontend bundle.
 PIPEUNCLE_AES_KEY = b'9610371598423434'
 PIPEUNCLE_API_BASE = 'https://pipeuncle-prod-afd-end-point-a2gfecefc8drfsgq.a03.azurefd.net/app-api'
-TLS_IMPERSONATION_HOSTS = {
-    'smokingpipes.com',
-    'www.smokingpipes.com',
-    '4noggins.com',
-    'www.4noggins.com',
-    '70cigars.com',
-    'www.70cigars.com',
-    'cgarsltd.co.uk',
-    'www.cgarsltd.co.uk',
-    'havahavana.com',
-    'www.havahavana.com',
-    'tobaccolifestyle.com',
-    'www.tobaccolifestyle.com',
-    'pipemoment.com',
-    'www.pipemoment.com',
-}
-HOST_IMPERSONATION_FALLBACKS = {
-    'cgarsltd.co.uk': ('chrome', 'chrome136', 'chrome131', 'chrome124', 'edge101'),
-    'www.cgarsltd.co.uk': ('chrome', 'chrome136', 'chrome131', 'chrome124', 'edge101'),
-}
-DEFAULT_REQUEST_HEADERS = {
-    'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8',
-    'Accept-Language': 'en-US,en;q=0.9',
-    'Cache-Control': 'no-cache',
-    'Pragma': 'no-cache',
-    'Upgrade-Insecure-Requests': '1',
-}
 _pipemoment_catalog_lock = threading.Lock()
-_pipemoment_catalog_cache: Optional[JsonObservation] = None
+_pipemoment_catalog_cache: Optional[JsonObservation] | bool = None
 _shopify_catalog_lock = threading.Lock()
 _shopify_catalog_cache: Dict[str, Tuple[Optional[Dict[str, JsonObservation]], str]] = {}
 _pipeuncle_block_lock = threading.Lock()
@@ -116,6 +92,8 @@ _pipeuncle_blocked_reason = ''
 SHOPIFY_CATALOG_ENDPOINTS = {
     '4noggins.com': 'https://4noggins.com/collections/tobacco/products.json',
     '70cigars.com': 'https://70cigars.com/collections/pipe-tobacco/products.json',
+    'havahavana.com': 'https://www.havahavana.com/collections/pipe-tobacco/products.json',
+    'tobaccolifestyle.com': 'https://tobaccolifestyle.com/collections/pipe-tobacco/products.json',
 }
 
 
@@ -130,91 +108,6 @@ class RunConfig:
     shard_total: int
     shard_index: int
     host_gates: Dict[str, 'HostGate'] = field(default_factory=dict, compare=False, repr=False)
-
-
-@dataclass(frozen=True)
-class HostPolicy:
-    max_parallel: int = 2
-    min_interval_seconds: float = 0.0
-    max_attempts: int = 3
-    backoff_base_seconds: float = 1.2
-    backoff_cap_seconds: float = 12.0
-
-
-DEFAULT_HOST_POLICY = HostPolicy()
-DEFAULT_HOST_POLICY_OVERRIDES = {
-    '4noggins.com': HostPolicy(max_parallel=1, min_interval_seconds=5.0, max_attempts=4, backoff_base_seconds=2.5),
-    'www.4noggins.com': HostPolicy(max_parallel=1, min_interval_seconds=5.0, max_attempts=4, backoff_base_seconds=2.5),
-    '70cigars.com': HostPolicy(max_parallel=1, min_interval_seconds=3.0, max_attempts=4, backoff_base_seconds=2.0),
-    'www.70cigars.com': HostPolicy(max_parallel=1, min_interval_seconds=3.0, max_attempts=4, backoff_base_seconds=2.0),
-    'cgarsltd.co.uk': HostPolicy(max_parallel=1, min_interval_seconds=2.5, max_attempts=3, backoff_base_seconds=2.0),
-    'www.cgarsltd.co.uk': HostPolicy(max_parallel=1, min_interval_seconds=2.5, max_attempts=3, backoff_base_seconds=2.0),
-    'dreamingpipes.com': HostPolicy(max_parallel=1, min_interval_seconds=1.5, max_attempts=4, backoff_base_seconds=2.0),
-    'www.dreamingpipes.com': HostPolicy(max_parallel=1, min_interval_seconds=1.5, max_attempts=4, backoff_base_seconds=2.0),
-    'havahavana.com': HostPolicy(max_parallel=1, min_interval_seconds=2.5, max_attempts=4, backoff_base_seconds=2.0),
-    'www.havahavana.com': HostPolicy(max_parallel=1, min_interval_seconds=2.5, max_attempts=4, backoff_base_seconds=2.0),
-    'pipeuncle.com': HostPolicy(max_parallel=1, min_interval_seconds=1.0, max_attempts=3, backoff_base_seconds=1.5),
-    'www.pipeuncle.com': HostPolicy(max_parallel=1, min_interval_seconds=1.0, max_attempts=3, backoff_base_seconds=1.5),
-    'tobaccolifestyle.com': HostPolicy(max_parallel=1, min_interval_seconds=2.5, max_attempts=4, backoff_base_seconds=2.0),
-    'www.tobaccolifestyle.com': HostPolicy(max_parallel=1, min_interval_seconds=2.5, max_attempts=4, backoff_base_seconds=2.0),
-    'pipemoment.com': HostPolicy(max_parallel=1, min_interval_seconds=1.5, max_attempts=4, backoff_base_seconds=1.5),
-    'www.pipemoment.com': HostPolicy(max_parallel=1, min_interval_seconds=1.5, max_attempts=4, backoff_base_seconds=1.5),
-}
-
-
-class HostCooldown(Exception):
-    def __init__(self, status_code: int, remaining: float):
-        self.status_code = status_code
-        self.remaining = remaining
-        super().__init__(f'http_{status_code}')
-
-
-class HostGate:
-    def __init__(self, policy: HostPolicy):
-        self._policy = policy
-        self._semaphore = threading.BoundedSemaphore(value=max(1, policy.max_parallel))
-        self._interval_lock = threading.Lock()
-        self._next_ready_at = 0.0
-        self._cooldown_until = 0.0
-        self._cooldown_status = 0
-
-    def check_cooldown(self) -> None:
-        with self._interval_lock:
-            remaining = self._cooldown_until - time.monotonic()
-            if remaining > 0:
-                raise HostCooldown(self._cooldown_status, remaining)
-
-    def observe_response(self, response) -> None:
-        if response.status_code not in TRANSIENT_STATUS_CODES:
-            return
-        retry_after = _retry_after_seconds(response)
-        if retry_after is None or retry_after <= self._policy.backoff_cap_seconds:
-            return
-        with self._interval_lock:
-            self._cooldown_until = max(self._cooldown_until, time.monotonic() + retry_after)
-            self._cooldown_status = response.status_code
-        self.check_cooldown()
-
-    def acquire(self) -> None:
-        self._semaphore.acquire()
-        try:
-            self.check_cooldown()
-            delay = 0.0
-            if self._policy.min_interval_seconds > 0:
-                with self._interval_lock:
-                    now = time.monotonic()
-                    delay = max(0.0, self._next_ready_at - now)
-                    scheduled = max(now, self._next_ready_at)
-                    self._next_ready_at = scheduled + self._policy.min_interval_seconds
-            if delay > 0:
-                time.sleep(delay)
-            self.check_cooldown()
-        except Exception:
-            self._semaphore.release()
-            raise
-
-    def release(self) -> None:
-        self._semaphore.release()
 
 
 def _utc_observation_time() -> str:
@@ -243,6 +136,18 @@ def _format_price(value) -> str:
     return f'${numeric:.2f}'
 
 
+def _format_shopify_catalog_price(value, host: str) -> str:
+    if host not in ('havahavana.com', 'tobaccolifestyle.com'):
+        return _format_price(value)
+    try:
+        numeric = float(value)
+    except (TypeError, ValueError):
+        return ''
+    if host == 'havahavana.com':
+        return f'£{numeric / 1.2:.2f}'
+    return f'HK${numeric:.2f}'
+
+
 def _format_ucp_price(amount, currency: str = 'USD', divisor: float = 1.0) -> str:
     try:
         numeric = float(amount) / 100 / divisor
@@ -257,10 +162,6 @@ def _format_ucp_price(amount, currency: str = 'USD', divisor: float = 1.0) -> st
         'EUR': '€',
     }.get(currency)
     return f'{symbol}{numeric:.2f}' if symbol else f'{currency} {numeric:.2f}'
-
-
-def _normalize_host(url: str) -> str:
-    return urlparse(url).netloc.lower().strip()
 
 
 def _format_counter(counter: Counter, limit: int = 12) -> str:
@@ -335,7 +236,7 @@ def _fetch_pipeuncle_via_api(url: str, gate: Optional[HostGate] = None) -> Dict:
         'terminal': '40',
         'X-Api-Encrypt': 'true',
     }
-    impersonate = os.getenv('MONITOR_HTTP_IMPERSONATE', 'chrome120').strip() or 'chrome120'
+    impersonate = os.getenv('MONITOR_HTTP_IMPERSONATE', 'chrome').strip() or 'chrome'
 
     if gate is not None:
         gate.acquire()
@@ -432,96 +333,14 @@ def _fetch_pipeuncle_via_api(url: str, gate: Optional[HostGate] = None) -> Dict:
 def _load_shopify_catalog(
     endpoint: str, gate: Optional[HostGate], policy: HostPolicy
 ) -> Tuple[Optional[Dict[str, JsonObservation]], str]:
-    # Keep both successful catalogs and failures for this run. A blocked feed
-    # must not be requested again for every product or every task page.
-    with _shopify_catalog_lock:
-        if endpoint in _shopify_catalog_cache:
-            return _shopify_catalog_cache[endpoint]
-        catalog: Dict[str, JsonObservation] = {}
-        reason = ''
-        for page in range(1, 41):
-            response = None
-            for attempt in range(1, policy.max_attempts + 1):
-                if gate is not None:
-                    gate.acquire()
-                try:
-                    response = requests.get(
-                        f'{endpoint}?limit=250&page={page}',
-                        timeout=20,
-                        headers={'Accept': 'application/json'},
-                    )
-                except RequestException as exc:
-                    reason = f'exception:{type(exc).__name__}'
-                    if attempt < policy.max_attempts:
-                        time.sleep(_compute_retry_delay(attempt, policy))
-                        continue
-                    break
-                finally:
-                    if gate is not None:
-                        gate.release()
-                if gate is not None:
-                    gate.observe_response(response)
-                if response.status_code in TRANSIENT_STATUS_CODES and attempt < policy.max_attempts:
-                    time.sleep(_compute_retry_delay(attempt, policy, response=response))
-                    continue
-                reason = '' if response.status_code == 200 else f'http_{response.status_code}'
-                break
-            if reason or response is None:
-                reason = reason or 'no_response'
-                break
-            observed_at = _utc_observation_time()
-            try:
-                payload = response.json()
-            except ValueError:
-                reason = 'invalid_json'
-                break
-            products = payload.get('products') if isinstance(payload, dict) else None
-            if not isinstance(products, list) or any(
-                not isinstance(p, dict) or not p.get('handle') for p in products
-            ):
-                reason = 'invalid_products'
-                break
-            if products and all(p['handle'] in catalog for p in products):
-                reason = 'pagination_repeated'
-                break
-            catalog.update({p['handle']: JsonObservation(p, observed_at) for p in products})
-            if len(products) < 250:
-                _shopify_catalog_cache[endpoint] = (catalog, '')
-                info(f'商品目录已加载 host={urlparse(endpoint).netloc} pages={page} products={len(catalog)}')
-                return catalog, ''
-        reason = reason or 'pagination_limit'
-        _shopify_catalog_cache[endpoint] = (None, reason)
-        return None, reason
+    return shopify._load_shopify_catalog(sys.modules[__name__], endpoint, gate, policy)
 
 
 def _crawl_shopify_via_catalog_json(url: str, reason_prefix: str, gate: Optional[HostGate] = None,
                                    policy: Optional[HostPolicy] = None) -> Optional[Dict]:
-    parsed = urlparse(url)
-    host = _normalize_host(url)
-    endpoint = SHOPIFY_CATALOG_ENDPOINTS.get(host.removeprefix('www.'))
-    if endpoint is None:
-        return None
-    parts = [part for part in parsed.path.split('/') if part]
-    try:
-        handle = parts[parts.index('products') + 1]
-    except (ValueError, IndexError):
-        return None
-    catalog, reason = _load_shopify_catalog(endpoint, gate, policy or _resolve_host_policy(host))
-    if reason:
-        return {'url': url, 'fetch_ok': False, 'in_stock': False, 'price': '',
-                'reason': f'{reason_prefix}_catalog_{reason}'}
-    product = catalog.get(handle) if catalog else None
-    if product is None:
-        # The collection may omit a listing or it may have been renamed.
-        # Preserve the existing UCP lookup instead of inventing out-of-stock.
-        return None
-    selected = _select_pipemoment_variant(product.payload, parsed)
-    if selected is None:
-        return {'url': url, 'fetch_ok': False, 'in_stock': False, 'price': '',
-                'reason': f'{reason_prefix}_catalog_variant_missing'}
-    return {'url': url, 'fetch_ok': True, 'in_stock': selected['in_stock'],
-            'price': _format_price(selected['variant'].get('price')), 'reason': '',
-            'observed_at': product.observed_at}
+    return shopify._crawl_shopify_via_catalog_json(
+        sys.modules[__name__], url, reason_prefix, gate=gate, policy=policy,
+    )
 
 
 def _crawl_shopify_via_ucp(
@@ -531,188 +350,12 @@ def _crawl_shopify_via_ucp(
     price_divisor: float = 1.0,
     search_limit: int = 10,
     gate: Optional[HostGate] = None,
+    policy: Optional[HostPolicy] = None,
 ) -> Dict:
-    path_parts = [part for part in urlparse(url).path.split('/') if part]
-    try:
-        products_index = path_parts.index('products')
-        handle = path_parts[products_index + 1]
-    except (ValueError, IndexError):
-        return {
-            'url': url,
-            'fetch_ok': False,
-            'in_stock': False,
-            'price': '',
-            'reason': f'{reason_prefix}_handle_missing',
-        }
-
-    headers = {
-        'Accept': 'application/json',
-        'Content-Type': 'application/json',
-    }
-    request_payload = {
-        'jsonrpc': '2.0',
-        'id': 1,
-        'method': 'tools/call',
-        'params': {
-            'name': 'search_catalog',
-            'arguments': {
-                'meta': {
-                    'ucp-agent': {
-                        'profile': UCP_AGENT_PROFILE,
-                    }
-                },
-                'catalog': {
-                    'query': handle.replace('-', ' '),
-                    'pagination': {'limit': search_limit},
-                },
-            },
-        },
-    }
-    impersonate = os.getenv('MONITOR_HTTP_IMPERSONATE', 'chrome').strip() or 'chrome'
-
-    response = None
-    for attempt in range(1, 3):
-        if gate is not None:
-            gate.acquire()
-        try:
-            response = curl_requests.post(
-                endpoint,
-                timeout=30,
-                headers=headers,
-                json=request_payload,
-                impersonate=impersonate,
-            )
-        except Exception as exc:
-            if attempt < 2:
-                time.sleep(1.0)
-                continue
-            return {
-                'url': url,
-                'fetch_ok': False,
-                'in_stock': False,
-                'price': '',
-                'reason': f'{reason_prefix}_api_exception:{type(exc).__name__}',
-            }
-        finally:
-            if gate is not None:
-                gate.release()
-
-        if gate is not None:
-            gate.observe_response(response)
-        if response.status_code in TRANSIENT_STATUS_CODES and attempt < 2:
-            time.sleep(1.0)
-            continue
-        break
-
-    if response is None or response.status_code != 200:
-        return {
-            'url': url,
-            'fetch_ok': False,
-            'in_stock': False,
-            'price': '',
-            'reason': f'{reason_prefix}_http_{response.status_code if response is not None else "unknown"}',
-        }
-
-    observed_at = _utc_observation_time()
-    try:
-        payload = response.json()
-    except ValueError as exc:
-        return {
-            'url': url,
-            'fetch_ok': False,
-            'in_stock': False,
-            'price': '',
-            'reason': f'{reason_prefix}_json_error:{type(exc).__name__}',
-        }
-
-    if not isinstance(payload, dict):
-        return {'url': url, 'fetch_ok': False, 'in_stock': False, 'price': '', 'reason': f'{reason_prefix}_ucp_invalid'}
-
-    if payload.get('error'):
-        error_code = payload['error'].get('code', 'unknown') if isinstance(payload['error'], dict) else 'unknown'
-        return {
-            'url': url,
-            'fetch_ok': False,
-            'in_stock': False,
-            'price': '',
-            'reason': f'{reason_prefix}_ucp_error_{error_code}',
-        }
-
-    result = payload.get('result')
-    if not isinstance(result, dict) or result.get('isError'):
-        return {'url': url, 'fetch_ok': False, 'in_stock': False, 'price': '', 'reason': f'{reason_prefix}_ucp_invalid'}
-
-    structured_content = result.get('structuredContent')
-    products = structured_content.get('products', []) if isinstance(structured_content, dict) else []
-    if not isinstance(products, list):
-        return {'url': url, 'fetch_ok': False, 'in_stock': False, 'price': '',
-                'reason': f'{reason_prefix}_ucp_products_invalid'}
-    product = next(
-        (item for item in products if isinstance(item, dict) and item.get('handle') == handle),
-        None,
+    return shopify._crawl_shopify_via_ucp(
+        sys.modules[__name__], url, endpoint, reason_prefix, price_divisor=price_divisor,
+        search_limit=search_limit, gate=gate, policy=policy,
     )
-    if product is None:
-        alias_products = [
-            item
-            for item in products
-            if isinstance(item, dict)
-            and isinstance(item.get('handle'), str)
-            and (
-                item['handle'].endswith(f'-{handle}')
-                or handle.endswith(f'-{item["handle"]}')
-            )
-        ]
-        if len(alias_products) == 1:
-            product = alias_products[0]
-    if product is None:
-        return {
-            'url': url,
-            'fetch_ok': False,
-            'in_stock': False,
-            'price': '',
-            'reason': f'{reason_prefix}_product_missing',
-        }
-
-    variants = product.get('variants') if isinstance(product, dict) else []
-    if not isinstance(variants, list) or not variants or not all(isinstance(variant, dict) for variant in variants):
-        return {'url': url, 'fetch_ok': False, 'in_stock': False, 'price': '',
-                'reason': f'{reason_prefix}_ucp_variants_missing'}
-    requested_variant = (parse_qs(urlparse(url).query).get('variant') or [''])[0]
-    if requested_variant:
-        # Shopify may return a numeric ID or a GraphQL ProductVariant global ID.
-        variants = [variant for variant in variants
-                    if str(variant.get('id', '')).rsplit('/', 1)[-1] == requested_variant]
-        if len(variants) != 1:
-            return {'url': url, 'fetch_ok': False, 'in_stock': False, 'price': '',
-                    'reason': f'{reason_prefix}_ucp_variant_missing'}
-    if not all(isinstance(variant.get('availability'), dict)
-               and isinstance(variant['availability'].get('available'), bool) for variant in variants):
-        return {'url': url, 'fetch_ok': False, 'in_stock': False, 'price': '',
-                'reason': f'{reason_prefix}_ucp_availability_unknown'}
-    available_variants = [
-        variant
-        for variant in variants
-        if isinstance(variant, dict)
-        and isinstance(variant.get('availability'), dict)
-        and variant['availability'].get('available')
-    ]
-    price_variant = available_variants[0] if available_variants else next(
-        (variant for variant in variants if isinstance(variant, dict)),
-        {},
-    )
-    price_detail = price_variant.get('price')
-    price_cents = price_detail.get('amount') if isinstance(price_detail, dict) else None
-    currency = price_detail.get('currency', 'USD') if isinstance(price_detail, dict) else 'USD'
-    price = _format_ucp_price(price_cents, currency, price_divisor) if price_cents is not None else ''
-
-    return {
-        'url': url,
-        'fetch_ok': True,
-        'in_stock': bool(available_variants),
-        'price': price,
-        'reason': '',
-        'observed_at': observed_at,
-    }
 
 
 def _get_pipemoment_json(
@@ -720,120 +363,18 @@ def _get_pipemoment_json(
     gate: Optional[HostGate] = None,
     policy: Optional[HostPolicy] = None,
 ) -> Optional[JsonObservation]:
-    headers = {'Accept': 'application/json'}
-    request_policy = policy or DEFAULT_HOST_POLICY_OVERRIDES['pipemoment.com']
-    response = None
-    for attempt in range(1, request_policy.max_attempts + 1):
-        if gate is not None:
-            gate.acquire()
-        try:
-            response = requests.get(
-                endpoint,
-                timeout=20,
-                headers=headers,
-            )
-        except Exception:
-            if attempt < request_policy.max_attempts:
-                time.sleep(_compute_retry_delay(attempt, request_policy))
-                continue
-            return None
-        finally:
-            if gate is not None:
-                gate.release()
-
-        if gate is not None:
-            gate.observe_response(response)
-        if (
-            response.status_code in TRANSIENT_STATUS_CODES
-            and attempt < request_policy.max_attempts
-        ):
-            time.sleep(_compute_retry_delay(attempt, request_policy, response=response))
-            continue
-        break
-
-    if response is None or response.status_code != 200:
-        return None
-    observed_at = _utc_observation_time()
-    try:
-        payload = response.json()
-    except ValueError:
-        return None
-    return JsonObservation(payload, observed_at) if isinstance(payload, dict) else None
+    return pipemoment._get_pipemoment_json(sys.modules[__name__], endpoint, gate=gate, policy=policy)
 
 
 def _load_pipemoment_catalog(
     gate: Optional[HostGate] = None,
     policy: Optional[HostPolicy] = None,
 ) -> Optional[JsonObservation]:
-    global _pipemoment_catalog_cache
-    if _pipemoment_catalog_cache is not None:
-        return _pipemoment_catalog_cache
-
-    with _pipemoment_catalog_lock:
-        if _pipemoment_catalog_cache is not None:
-            return _pipemoment_catalog_cache
-        response = _get_pipemoment_json(
-            PIPEMOMENT_CATALOG_ENDPOINT,
-            gate=gate,
-            policy=policy,
-        )
-        if response is None:
-            return None
-        products = response.payload.get('products')
-        if not isinstance(products, list):
-            return None
-        catalog = {
-            str(product['handle']): product
-            for product in products
-            if isinstance(product, dict) and product.get('handle')
-        }
-        _pipemoment_catalog_cache = JsonObservation(catalog, response.observed_at)
-        return _pipemoment_catalog_cache
+    return pipemoment._load_pipemoment_catalog(sys.modules[__name__], gate=gate, policy=policy)
 
 
 def _select_pipemoment_variant(product: Dict, parsed_url) -> Optional[Dict]:
-    variants = product.get('variants') if isinstance(product, dict) else None
-    if not isinstance(variants, list) or not variants or not all(
-        isinstance(variant, dict) for variant in variants
-    ):
-        return None
-
-    target_variant = None
-    target_ids = parse_qs(parsed_url.query).get('variant', [])
-    if target_ids:
-        target_id = str(target_ids[0])
-        target_variant = next(
-            (
-                variant
-                for variant in variants
-                if isinstance(variant, dict) and str(variant.get('id')) == target_id
-            ),
-            None,
-        )
-        if target_variant is None:
-            return None
-
-    stock_variants = [target_variant] if target_variant is not None else variants
-    if not all(isinstance(variant.get('available'), bool) for variant in stock_variants):
-        return None
-    available_variants = [
-        variant
-        for variant in stock_variants
-        if variant['available']
-    ]
-    selected_variant = target_variant or (
-        available_variants[0]
-        if available_variants
-        else stock_variants[0]
-    )
-    return {
-        'variant': selected_variant,
-        'in_stock': (
-            target_variant['available']
-            if target_variant
-            else bool(available_variants)
-        ),
-    }
+    return pipemoment._select_pipemoment_variant(sys.modules[__name__], product, parsed_url)
 
 
 def _crawl_pipemoment_via_catalog_json(
@@ -841,30 +382,9 @@ def _crawl_pipemoment_via_catalog_json(
     gate: Optional[HostGate] = None,
     policy: Optional[HostPolicy] = None,
 ) -> Optional[Dict]:
-    parsed = urlparse(url)
-    path_parts = [part for part in parsed.path.split('/') if part]
-    try:
-        products_index = path_parts.index('products')
-        handle = path_parts[products_index + 1]
-    except (ValueError, IndexError):
-        return None
-
-    catalog = _load_pipemoment_catalog(gate=gate, policy=policy)
-    if catalog is None:
-        return None
-    product = catalog.payload.get(handle)
-    selected = _select_pipemoment_variant(product, parsed) if product else None
-    if selected is None:
-        return None
-    price = _format_price(selected['variant'].get('price'))
-    return {
-        'url': url,
-        'fetch_ok': True,
-        'in_stock': selected['in_stock'],
-        'price': price,
-        'reason': '',
-        'observed_at': catalog.observed_at,
-    }
+    return pipemoment._crawl_pipemoment_via_catalog_json(
+        sys.modules[__name__], url, gate=gate, policy=policy,
+    )
 
 
 def _crawl_pipemoment_via_product_json(
@@ -872,148 +392,61 @@ def _crawl_pipemoment_via_product_json(
     gate: Optional[HostGate] = None,
     policy: Optional[HostPolicy] = None,
 ) -> Optional[Dict]:
-    parsed = urlparse(url)
-    path_parts = [part for part in parsed.path.split('/') if part]
-    try:
-        products_index = path_parts.index('products')
-        handle = path_parts[products_index + 1]
-    except (ValueError, IndexError):
-        return None
-
-    product_url = f'{parsed.scheme}://{parsed.netloc}{parsed.path.rstrip("/")}.js'
-    response = _get_pipemoment_json(product_url, gate=gate, policy=policy)
-    if response is None or response.payload.get('handle') != handle:
-        return None
-    selected = _select_pipemoment_variant(response.payload, parsed)
-    if selected is None:
-        return None
-    selected_variant = selected['variant']
-    price = _format_ucp_price(selected_variant.get('price'), 'USD')
-    return {
-        'url': url,
-        'fetch_ok': True,
-        'in_stock': selected['in_stock'],
-        'price': price,
-        'reason': '',
-        'observed_at': response.observed_at,
-    }
+    return pipemoment._crawl_pipemoment_via_product_json(
+        sys.modules[__name__], url, gate=gate, policy=policy,
+    )
 
 
-def _load_host_policy_overrides() -> Dict[str, HostPolicy]:
-    raw = os.getenv('HOST_POLICY_JSON', '').strip()
-    if not raw:
-        return {}
-    try:
-        payload = json.loads(raw)
-    except json.JSONDecodeError as exc:
-        warn(f'HOST_POLICY_JSON 解析失败，忽略自定义 host 策略: {exc}')
-        return {}
-    if not isinstance(payload, dict):
-        warn('HOST_POLICY_JSON 不是对象，忽略自定义 host 策略')
-        return {}
+def _html_guard_reason(html: str) -> str:
+    lowered = html.casefold()
+    challenge_markers = (
+        'cf-challenge', 'cf_chl_', 'attention required', 'verify you are human',
+        'access denied', 'please enable cookies', 'captcha challenge',
+        'verify the captcha', 'cdn-cgi/challenge-platform/',
+    )
+    if any(marker in lowered for marker in challenge_markers):
+        return 'suspicious_page'
 
-    policies: Dict[str, HostPolicy] = {}
-    for host, config in payload.items():
-        if not isinstance(host, str) or not isinstance(config, dict):
-            continue
-        normalized_host = host.lower().strip()
-        policies[normalized_host] = HostPolicy(
-            max_parallel=max(1, int(config.get('max_parallel', DEFAULT_HOST_POLICY.max_parallel))),
-            min_interval_seconds=max(0.0, float(config.get('min_interval_seconds', DEFAULT_HOST_POLICY.min_interval_seconds))),
-            max_attempts=max(1, int(config.get('max_attempts', DEFAULT_HOST_POLICY.max_attempts))),
-            backoff_base_seconds=max(0.1, float(config.get('backoff_base_seconds', DEFAULT_HOST_POLICY.backoff_base_seconds))),
-            backoff_cap_seconds=max(0.5, float(config.get('backoff_cap_seconds', DEFAULT_HOST_POLICY.backoff_cap_seconds))),
-        )
-    return policies
+    title = re.search(r'<title[^>]*>([^<]*)</title>', lowered)
+    if title and re.search(r'\b(?:captcha|just a moment|checking your browser)\b', title.group(1)):
+        return 'suspicious_page'
 
+    soup = None
+    if 'captcha' in lowered or 'checking your browser' in lowered:
+        soup = BeautifulSoup(html, 'lxml')
+        for element in soup.select('script, style, noscript, template'):
+            element.decompose()
+        visible_text = soup.get_text(' ', strip=True).casefold()
+        if re.search(
+            r'\b(?:checking your browser|(?:please\s+)?(?:complete|solve|enter|verify)\s+'
+            r'(?:the\s+|a\s+)?captcha|captcha\s+(?:required|verification))\b',
+            visible_text,
+        ):
+            return 'suspicious_page'
+    if len(html) >= 2000:
+        return ''
 
-def _resolve_host_policy(host: str, host_policy_overrides: Optional[Dict[str, HostPolicy]] = None) -> HostPolicy:
-    if host_policy_overrides and host in host_policy_overrides:
-        return host_policy_overrides[host]
-    if host in DEFAULT_HOST_POLICY_OVERRIDES:
-        return DEFAULT_HOST_POLICY_OVERRIDES[host]
-    return DEFAULT_HOST_POLICY
-
-
-def _build_host_gates(tasks: List[Dict], host_policy_overrides: Optional[Dict[str, HostPolicy]] = None,
-                      existing: Optional[Dict[str, HostGate]] = None) -> Dict[str, HostGate]:
-    gates = existing if existing is not None else {}
-    for task in tasks:
-        host = _normalize_host(task.get('url', ''))
-        if not host or host in gates:
-            continue
-        canonical = host.removeprefix('www.')
-        gates[host] = (gates.get(canonical) or gates.get('www.' + canonical)
-                       or HostGate(_resolve_host_policy(host, host_policy_overrides)))
-    return gates
-
-
-def _retry_after_seconds(response) -> Optional[float]:
-    value = (response.headers or {}).get('Retry-After')
-    if not value:
-        return None
-    value = value.strip()
-    if not value:
-        return None
-    if value.isdigit():
-        return max(0.0, float(value))
-    try:
-        retry_at = parsedate_to_datetime(value)
-    except (TypeError, ValueError, IndexError, OverflowError):
-        return None
-    return max(0.0, retry_at.timestamp() - time.time())
-
-
-def _should_retry_status(status_code: int) -> bool:
-    return status_code in TRANSIENT_STATUS_CODES
-
-
-def _should_retry_exception(exc: Exception) -> bool:
-    return isinstance(exc, RequestException)
-
-
-def _compute_retry_delay(attempt_index: int, policy: HostPolicy, response=None) -> float:
-    retry_after = _retry_after_seconds(response) if response is not None else None
-    if retry_after is not None:
-        return min(policy.backoff_cap_seconds, retry_after)
-    backoff = policy.backoff_base_seconds * (2 ** max(0, attempt_index - 1))
-    jitter = random.uniform(0.0, 0.35)
-    return min(policy.backoff_cap_seconds, backoff + jitter)
+    if soup is None:
+        soup = BeautifulSoup(html, 'lxml')
+    product = soup.select_one(
+        '[itemtype*="Product"], [data-product-id], [id*="product"], [class*="product"]'
+    )
+    if product is None:
+        return 'page_too_short'
+    text = product.get_text(' ', strip=True)
+    has_price = bool(PRICE_PATTERN.search(text) or product.select_one('[itemprop="price"], [data-price]'))
+    has_title = product.find('h1') is not None
+    has_stock = re.search(r'\b(?:in stock|out of stock|sold out|add to cart|add to bag|buy now)\b',
+                          text.casefold()) is not None
+    return '' if has_stock and (has_price or has_title) else 'page_too_short'
 
 
 def _build_http_client(host: str):
-    if host in TLS_IMPERSONATION_HOSTS:
-        return curl_requests.Session()
-    return cloudscraper.create_scraper()
+    return http_client.build_http_client(host, curl_requests.Session, cloudscraper.create_scraper)
 
 
 def _request_with_headers(scraper, url: str, headers: Dict[str, str], use_impersonation: bool):
-    request_headers = dict(DEFAULT_REQUEST_HEADERS)
-    request_headers.update(headers or {})
-    if use_impersonation:
-        host = _normalize_host(url)
-        impersonate = os.getenv('MONITOR_HTTP_IMPERSONATE', 'chrome').strip() or 'chrome'
-        variants = [impersonate]
-        for candidate in HOST_IMPERSONATION_FALLBACKS.get(host, ()):
-            if candidate not in variants:
-                variants.append(candidate)
-        response = None
-        last_exception = None
-        for candidate in variants:
-            try:
-                response = scraper.get(url, timeout=20, headers=request_headers, impersonate=candidate)
-            except Exception as exc:
-                last_exception = exc
-                warn(f'TLS impersonation profile failed host={host} profile={candidate} exception={type(exc).__name__}')
-                continue
-            if response.status_code != 403:
-                return response
-        if response is not None:
-            return response
-        if last_exception is not None:
-            raise last_exception
-        raise RuntimeError('all_impersonation_profiles_failed')
-    return scraper.get(url, timeout=20, headers=request_headers)
+    return http_client.request_with_headers(scraper, url, headers, use_impersonation, warn)
 
 
 def _request_once(scraper, url: str, gate: Optional[HostGate], headers: Optional[Dict[str, str]] = None):
@@ -1028,6 +461,17 @@ def _request_once(scraper, url: str, gate: Optional[HostGate], headers: Optional
         return response
     finally:
         gate.release()
+
+
+def _with_price_observation(result: Dict) -> Dict:
+    normalized = dict(result)
+    normalized.pop('price_observed_at', None)
+    price = normalized.get('price')
+    observed_at = normalized.get('observed_at')
+    if (normalized.get('fetch_ok') is True and isinstance(price, str) and price.strip()
+            and isinstance(observed_at, str) and observed_at.strip()):
+        normalized['price_observed_at'] = observed_at
+    return normalized
 
 
 def crawl_one(
@@ -1045,7 +489,7 @@ def crawl_one(
     try:
         if gate is not None:
             gate.check_cooldown()
-        return _crawl_one_with_gate(task, host_gates, host_policy_overrides)
+        return _with_price_observation(_crawl_one_with_gate(task, host_gates, host_policy_overrides))
     except HostCooldown as exc:
         return {'url': task.get('url', ''), 'fetch_ok': False, 'in_stock': False, 'price': '',
                 'reason': f'host_cooldown:http_{exc.status_code}',
@@ -1078,6 +522,7 @@ def _crawl_one_with_gate(
             FOURNOGGINS_UCP_ENDPOINT,
             'fournoggins',
             gate=host_gate,
+            policy=_resolve_host_policy(host, host_policy_overrides),
         )
     if host in SEVENTYCIGARS_HOSTS:
         catalog_result = _crawl_shopify_via_catalog_json(
@@ -1090,21 +535,36 @@ def _crawl_one_with_gate(
             SEVENTYCIGARS_UCP_ENDPOINT,
             'seventycigars',
             gate=host_gate,
+            policy=_resolve_host_policy(host, host_policy_overrides),
         )
     if host in TOBACCOLIFESTYLE_HOSTS:
+        host_policy = _resolve_host_policy(host, host_policy_overrides)
+        catalog_result = _crawl_shopify_via_catalog_json(
+            url, 'tobaccolifestyle', gate=host_gate, policy=host_policy,
+        )
+        if catalog_result is not None:
+            return catalog_result
         return _crawl_shopify_via_ucp(
             url,
             TOBACCOLIFESTYLE_UCP_ENDPOINT,
             'tobaccolifestyle',
             gate=host_gate,
+            policy=host_policy,
         )
     if host in HAVAHAVANA_HOSTS:
+        host_policy = _resolve_host_policy(host, host_policy_overrides)
+        catalog_result = _crawl_shopify_via_catalog_json(
+            url, 'havahavana', gate=host_gate, policy=host_policy,
+        )
+        if catalog_result is not None:
+            return catalog_result
         return _crawl_shopify_via_ucp(
             url,
             HAVAHAVANA_UCP_ENDPOINT,
             'havahavana',
             price_divisor=1.2,
             gate=host_gate,
+            policy=host_policy,
         )
     if host in PIPEMOMENT_HOSTS:
         pipemoment_policy = _resolve_host_policy(host, host_policy_overrides)
@@ -1128,22 +588,58 @@ def _crawl_one_with_gate(
             'pipemoment',
             search_limit=50,
             gate=host_gate,
+            policy=pipemoment_policy,
         )
 
     host_policy = _resolve_host_policy(host, host_policy_overrides)
     if STRATEGY_RUNTIME.requires_selenium(task):
-        return {'url': url, **STRATEGY_RUNTIME.evaluate(task, '')}
+        result = STRATEGY_RUNTIME.evaluate(task, '')
+        if result.get('fetch_ok'):
+            return {'url': url, **result, 'observed_at': _utc_observation_time()}
+        return {'url': url, **result}
 
     scraper = _build_http_client(host)
-    request_headers = STRATEGY_RUNTIME.get_request_headers(task)
-    for attempt in range(1, host_policy.max_attempts + 1):
-        try:
-            response = _request_once(scraper, url, host_gate, headers=request_headers)
-            if response.status_code != 200:
-                if attempt < host_policy.max_attempts and _should_retry_status(response.status_code):
-                    delay = _compute_retry_delay(attempt, host_policy, response=response)
+    try:
+        request_headers = STRATEGY_RUNTIME.get_request_headers(task)
+        for attempt in range(1, host_policy.max_attempts + 1):
+            try:
+                response = _request_once(scraper, url, host_gate, headers=request_headers)
+                if response.status_code != 200:
+                    if attempt < host_policy.max_attempts and _should_retry_status(response.status_code):
+                        delay = _compute_retry_delay(attempt, host_policy, response=response)
+                        warn(
+                            f'请求返回 {response.status_code}，准备重试 host={host} '
+                            f'attempt={attempt}/{host_policy.max_attempts} delay={delay:.1f}s url={url}'
+                        )
+                        time.sleep(delay)
+                        continue
+                    return {
+                        'url': url,
+                        'fetch_ok': False,
+                        'in_stock': False,
+                        'price': '',
+                        'reason': f'http_{response.status_code}',
+                    }
+                html = response.text
+                guard_reason = _html_guard_reason(html)
+                if guard_reason:
+                    return {'url': url, 'fetch_ok': False, 'in_stock': False,
+                            'price': '', 'reason': guard_reason}
+                observed_at = _utc_observation_time()
+                result = STRATEGY_RUNTIME.evaluate(task, html)
+                if not result:
+                    text = BeautifulSoup(html, 'lxml').get_text(' ', strip=True)
+                    result = {**generic_stock_result(text), 'price': _extract_price(text)}
+                if result.get('fetch_ok'):
+                    return {'url': url, **result, 'observed_at': observed_at}
+                return {'url': url, **result}
+            except HostCooldown:
+                raise
+            except Exception as exc:
+                if attempt < host_policy.max_attempts and _should_retry_exception(exc):
+                    delay = _compute_retry_delay(attempt, host_policy)
                     warn(
-                        f'请求返回 {response.status_code}，准备重试 host={host} '
+                        f'请求异常，准备重试 host={host} exception={type(exc).__name__} '
                         f'attempt={attempt}/{host_policy.max_attempts} delay={delay:.1f}s url={url}'
                     )
                     time.sleep(delay)
@@ -1153,35 +649,25 @@ def _crawl_one_with_gate(
                     'fetch_ok': False,
                     'in_stock': False,
                     'price': '',
-                    'reason': f'http_{response.status_code}',
+                    'reason': f'exception:{type(exc).__name__}',
                 }
-            observed_at = _utc_observation_time()
-            soup = BeautifulSoup(response.text, 'lxml')
-            text = soup.get_text(' ', strip=True)
-            result = STRATEGY_RUNTIME.evaluate(task, response.text)
-            if not result:
-                result = {**generic_stock_result(text), 'price': _extract_price(text)}
-            if result.get('fetch_ok'):
-                return {'url': url, **result, 'observed_at': observed_at}
-            return {'url': url, **result}
-        except HostCooldown:
-            raise
-        except Exception as exc:
-            if attempt < host_policy.max_attempts and _should_retry_exception(exc):
-                delay = _compute_retry_delay(attempt, host_policy)
-                warn(
-                    f'请求异常，准备重试 host={host} exception={type(exc).__name__} '
-                    f'attempt={attempt}/{host_policy.max_attempts} delay={delay:.1f}s url={url}'
-                )
-                time.sleep(delay)
-                continue
-            return {
-                'url': url,
-                'fetch_ok': False,
-                'in_stock': False,
-                'price': '',
-                'reason': f'exception:{type(exc).__name__}',
-            }
+    finally:
+        scraper.close()
+
+
+def _interleave_tasks_by_host(tasks: List[Dict]) -> List[Dict]:
+    groups = {}
+    for task in tasks:
+        host = _normalize_host(task.get('url', '')).removeprefix('www.')
+        groups.setdefault(host, deque()).append(task)
+    hosts = deque(groups)
+    ordered = []
+    while hosts:
+        host = hosts.popleft()
+        ordered.append(groups[host].popleft())
+        if groups[host]:
+            hosts.append(host)
+    return ordered
 
 
 def crawl_all(tasks: List[Dict], max_workers: int,
@@ -1190,7 +676,8 @@ def crawl_all(tasks: List[Dict], max_workers: int,
     host_policy_overrides = _load_host_policy_overrides()
     host_gates = _build_host_gates(tasks, host_policy_overrides, existing=host_gates)
     with ThreadPoolExecutor(max_workers=max_workers) as executor:
-        futures = [executor.submit(crawl_one, t, host_gates, host_policy_overrides) for t in tasks]
+        futures = [executor.submit(crawl_one, t, host_gates, host_policy_overrides)
+                   for t in _interleave_tasks_by_host(tasks)]
         for future in as_completed(futures):
             results.append(future.result())
     return results
@@ -1426,7 +913,7 @@ def _check_run_health(totals: Dict[str, int], reason_counts: Counter,
 
 def main() -> None:
     config = _load_run_config()
-    run_id = datetime.utcnow().strftime('%Y%m%dT%H%M%SZ')
+    run_id = datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')
 
     start = time.time()
     STRATEGY_RUNTIME.load()

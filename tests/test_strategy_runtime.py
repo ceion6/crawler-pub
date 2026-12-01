@@ -59,6 +59,29 @@ class _StockStrategy:
         return '€10.00'
 
 
+class SiteStrategy:
+    def is_page_complete(self, soup, url, text_content):
+        return True
+
+
+class _NoSpecificCompletenessStrategy(SiteStrategy):
+    site_identifier = 'example.test'
+
+    def requires_selenium(self):
+        return False
+
+    def check_stock(self, soup, url, text_content):
+        return False
+
+    def extract_price(self, soup, url, task=None):
+        return '$12.50'
+
+
+class _ExplicitCompletenessStrategy(_NoSpecificCompletenessStrategy):
+    def is_page_complete(self, soup, url, text_content):
+        return True
+
+
 class StrategyRuntimeTests(unittest.TestCase):
     def test_evaluate_normalizes_task_keys_for_selenium_strategy(self):
         runtime = StrategyRuntime()
@@ -117,9 +140,52 @@ class StrategyRuntimeTests(unittest.TestCase):
         runtime._registry = _StaticRegistry(strategy)
 
         result = runtime.evaluate({'url': 'https://example.test/products/sample'},
-                                  '<html><body>Sold out <button>Add to cart</button></body></html>')
+                                  '<main class="product"><h1>Sample</h1><span class="price">€10.00</span>'
+                                  '<p>Sold out</p><button>Add to cart</button></main>')
 
         self.assertEqual(result, {'fetch_ok': True, 'in_stock': False, 'price': '€10.00', 'reason': ''})
+
+    def test_inherited_noop_completeness_does_not_trust_long_partial_page(self):
+        runtime = StrategyRuntime()
+        runtime._registry = _StaticRegistry(_NoSpecificCompletenessStrategy())
+
+        result = runtime.evaluate({'url': 'https://example.test/products/sample'},
+                                  '<html><body>' + 'x' * 2100 + '</body></html>')
+
+        self.assertEqual(result, {'fetch_ok': False, 'in_stock': False,
+                                  'price': '', 'reason': 'incomplete_product_page'})
+
+    def test_inherited_noop_completeness_accepts_explicit_product_stockout(self):
+        runtime = StrategyRuntime()
+        runtime._registry = _StaticRegistry(_NoSpecificCompletenessStrategy())
+        html = ('<main class="product"><h1>Sample</h1><span class="price">$12.50</span>'
+                '<p class="stock out-of-stock">Sold out</p></main>')
+
+        result = runtime.evaluate({'url': 'https://example.test/products/sample'}, html)
+
+        self.assertEqual(result, {'fetch_ok': True, 'in_stock': False,
+                                  'price': '$12.50', 'reason': ''})
+
+    def test_inherited_noop_completeness_requires_negative_evidence(self):
+        runtime = StrategyRuntime()
+        runtime._registry = _StaticRegistry(_NoSpecificCompletenessStrategy())
+        html = ('<main class="product"><h1>Sample</h1><span class="price">$12.50</span>'
+                '<p>Delivery information</p></main>')
+
+        result = runtime.evaluate({'url': 'https://example.test/products/sample'}, html)
+
+        self.assertEqual(result, {'fetch_ok': False, 'in_stock': False,
+                                  'price': '', 'reason': 'missing_stock_evidence'})
+
+    def test_specific_completeness_preserves_site_stock_decision(self):
+        runtime = StrategyRuntime()
+        runtime._registry = _StaticRegistry(_ExplicitCompletenessStrategy())
+
+        result = runtime.evaluate({'url': 'https://example.test/products/sample'},
+                                  '<main class="product"><h1>Sample</h1></main>')
+
+        self.assertEqual(result, {'fetch_ok': True, 'in_stock': False,
+                                  'price': '$12.50', 'reason': ''})
 
 
 if __name__ == '__main__':

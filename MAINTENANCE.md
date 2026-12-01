@@ -66,4 +66,9 @@ The generic parser requires explicit, consistent stock markers. Missing or
 conflicting markers produce failed observations and preserve the last
 confirmed inventory.
 
-Local checks: `python -m pytest tests -q` and `git diff --check`.
+Local checks: `python -m pytest tests -q` (or `pytest tests -q`) and `git diff --check`.
+The `Tests` workflow runs the same suite on pushes and pull requests.
+`runner/host_gate.py` owns per-host pacing and retry policy; `runner/http_client.py`
+owns HTML sessions and TLS profile fallback. `runner/providers/shopify.py` and
+`runner/providers/pipemoment.py` handle those feeds; `runner/main.py` keeps the
+run orchestration and compatibility entry points.

@@ -16,6 +16,10 @@ class FakeResponse:
         self.headers = headers or {}
 
 
+def complete_html(text: str) -> str:
+    return f'<html><body>{text}</body></html><!--{"x" * 2000}-->'
+
+
 class RunnerMainTests(unittest.TestCase):
     def setUp(self):
         main._pipemoment_catalog_cache = None
@@ -50,7 +54,7 @@ class RunnerMainTests(unittest.TestCase):
         scraper = Mock()
         scraper.get.side_effect = [
             FakeResponse(503, headers={'Retry-After': '0'}),
-            FakeResponse(200, '<html><body>Add to cart $12.50</body></html>'),
+            FakeResponse(200, complete_html('Add to cart $12.50')),
         ]
 
         with patch('runner.main.cloudscraper.create_scraper', return_value=scraper):
@@ -77,7 +81,7 @@ class RunnerMainTests(unittest.TestCase):
         )
         for text, fetch_ok, in_stock, reason in cases:
             with self.subTest(text=text):
-                response = FakeResponse(200, f'<html><body>{text} $12.50</body></html>')
+                response = FakeResponse(200, complete_html(f'{text} $12.50'))
                 with patch('runner.main._build_http_client'), \
                         patch('runner.main._request_once', return_value=response), \
                         patch('runner.main._utc_observation_time', return_value=observation_time), \
@@ -92,7 +96,7 @@ class RunnerMainTests(unittest.TestCase):
 
     def test_http_strategy_observation_is_timed_before_parse(self):
         task = {'url': 'https://example.test/products/sample'}
-        response = FakeResponse(200, '<html><body>Fixture</body></html>')
+        response = FakeResponse(200, complete_html('Fixture'))
         observation_time = '2026-10-22T07:40:00Z'
 
         with patch('runner.main._build_http_client'), \

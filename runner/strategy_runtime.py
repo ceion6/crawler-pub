@@ -35,6 +35,32 @@ def generic_stock_result(text: str) -> Dict:
     return {'fetch_ok': not reason, 'in_stock': in_stock and not reason, 'reason': reason}
 
 
+def _has_specific_completeness_check(strategy) -> bool:
+    # The bundled SiteStrategy default always returns True, so it is not a page check.
+    owner = next((cls for cls in type(strategy).__mro__ if 'is_page_complete' in cls.__dict__), None)
+    return owner is not None and owner.__name__ != 'SiteStrategy'
+
+
+def _unverified_stockout_reason(soup: BeautifulSoup) -> str:
+    product = next((element for element in soup.select(
+        '[itemtype*="Product"], [data-product-id], [id*="product"], [class*="product"]'
+    ) if element.find('h1') or element.has_attr('data-product-id')
+                   or 'Product' in element.get('itemtype', '')), None)
+    if product is None:
+        return 'incomplete_product_page'
+
+    product_text = product.get_text(' ', strip=True).casefold()
+    if _OUT_OF_STOCK_MARKERS.search(product_text):
+        return ''
+    if product.select_one(
+        '[class*="out-of-stock"], [class*="sold-out"], [data-stock="out"], '
+        '[data-availability="out-of-stock"], [itemprop="availability"][content*="OutOfStock"], '
+        '[itemprop="availability"][href*="OutOfStock"]'
+    ):
+        return ''
+    return 'missing_stock_evidence'
+
+
 class StrategyRuntime:
     def __init__(self):
         self._registry = None
@@ -153,6 +179,10 @@ class StrategyRuntime:
                 'in_stock': bool(strategy.check_stock(soup, url, text_content)),
                 'reason': '',
             }
+            if not stock_result['in_stock'] and not _has_specific_completeness_check(strategy):
+                reason = _unverified_stockout_reason(soup)
+                if reason:
+                    return {'fetch_ok': False, 'in_stock': False, 'price': '', 'reason': reason}
         try:
             price = strategy.extract_price(soup, url, normalized_task) or ''
         except TypeError:

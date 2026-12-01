@@ -44,6 +44,8 @@ class ShopifyCatalogTests(unittest.TestCase):
         self.assertIn('page=2', get.call_args_list[1].args[0])
         self.assertEqual([result['observed_at'] for result in results], page_times)
         self.assertEqual(reused['observed_at'], page_times[0])
+        self.assertEqual([result['price_observed_at'] for result in results], page_times)
+        self.assertEqual(reused['price_observed_at'], page_times[0])
 
     def test_requested_variant_stock_is_used(self):
         item = product('sample', variant_id=1, available=True)
