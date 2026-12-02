@@ -2,12 +2,13 @@ from __future__ import annotations
 
 import time
 from typing import Dict, Optional
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import urlparse
 
 import requests
 
 from runner.host_gate import HostGate, HostPolicy
 from runner.observations import JsonObservation
+from runner.providers.shopify import _shopify_variant_id, merge_catalog_page, requested_variant
 
 
 def _get_pipemoment_json(ctx,
@@ -67,7 +68,7 @@ def _load_pipemoment_catalog(ctx,
     with ctx._pipemoment_catalog_lock:
         if ctx._pipemoment_catalog_cache is not None:
             return ctx._pipemoment_catalog_cache if isinstance(ctx._pipemoment_catalog_cache, JsonObservation) else None
-        catalog: Dict[str, JsonObservation] = {}
+        catalog: Dict[str, Optional[JsonObservation]] = {}
         for page in range(1, 41):
             endpoint = ctx.PIPEMOMENT_CATALOG_ENDPOINT.replace('page=1', f'page={page}')
             response = ctx._get_pipemoment_json(endpoint, gate=gate, policy=policy)
@@ -75,13 +76,13 @@ def _load_pipemoment_catalog(ctx,
                 break
             products = response.payload.get('products')
             if not isinstance(products, list) or any(
-                not isinstance(product, dict) or not product.get('handle') for product in products
+                not isinstance(product, dict) or not isinstance(product.get('handle'), str)
+                or not product['handle'].strip() for product in products
             ):
                 break
-            if products and all(str(product['handle']) in catalog for product in products):
+            if products and all(product['handle'] in catalog for product in products):
                 break
-            catalog.update({str(product['handle']): JsonObservation(product, response.observed_at)
-                            for product in products})
+            merge_catalog_page(catalog, products, response.observed_at)
             if len(products) < 250:
                 ctx._pipemoment_catalog_cache = JsonObservation(catalog, response.observed_at)
                 return ctx._pipemoment_catalog_cache
@@ -97,19 +98,14 @@ def _select_pipemoment_variant(ctx, product: Dict, parsed_url) -> Optional[Dict]
         return None
 
     target_variant = None
-    target_ids = parse_qs(parsed_url.query).get('variant', [])
-    if target_ids:
-        target_id = str(target_ids[0])
-        target_variant = next(
-            (
-                variant
-                for variant in variants
-                if isinstance(variant, dict) and str(variant.get('id')) == target_id
-            ),
-            None,
-        )
-        if target_variant is None:
+    target_id = requested_variant(parsed_url)
+    if target_id is None:
+        return None
+    if target_id:
+        matches = [variant for variant in variants if _shopify_variant_id(variant.get('id')) == target_id]
+        if len(matches) != 1:
             return None
+        target_variant = matches[0]
 
     stock_variants = [target_variant] if target_variant is not None else variants
     if not all(isinstance(variant.get('available'), bool) for variant in stock_variants):
@@ -151,6 +147,9 @@ def _crawl_pipemoment_via_catalog_json(ctx,
     if catalog is None:
         return None
     product = catalog.payload.get(handle)
+    if product is None and handle in catalog.payload:
+        return {'url': url, 'fetch_ok': False, 'in_stock': False, 'price': '',
+                'reason': 'pipemoment_catalog_ambiguous_product'}
     selected = ctx._select_pipemoment_variant(product.payload, parsed) if product else None
     if selected is None:
         return None

@@ -91,7 +91,7 @@ _pipemoment_catalog_lock = threading.Lock()
 _pipemoment_catalog_cache: Optional[JsonObservation] | bool = None
 _shopify_catalog_locks_guard = threading.Lock()
 _shopify_catalog_locks = {}
-_shopify_catalog_cache: Dict[str, Tuple[Optional[Dict[str, JsonObservation]], str]] = {}
+_shopify_catalog_cache: Dict[str, Tuple[Optional[Dict[str, Optional[JsonObservation]]], str]] = {}
 _pipeuncle_block_lock = threading.Lock()
 _pipeuncle_blocked_reason = ''
 SHOPIFY_CATALOG_ENDPOINTS = {
@@ -338,7 +338,7 @@ def _fetch_pipeuncle_via_api(url: str, gate: Optional[HostGate] = None) -> Dict:
 
 def _load_shopify_catalog(
     endpoint: str, gate: Optional[HostGate], policy: HostPolicy
-) -> Tuple[Optional[Dict[str, JsonObservation]], str]:
+) -> Tuple[Optional[Dict[str, Optional[JsonObservation]]], str]:
     return shopify._load_shopify_catalog(sys.modules[__name__], endpoint, gate, policy)
 
 
@@ -513,6 +513,10 @@ def _crawl_one_with_gate(
         return _build_skip_result(url, 'skipped_smokingpipes')
     if (urlparse(url).hostname or '').rstrip('.') in PIPEUNCLE_HOSTS:
         return _crawl_pipeuncle_via_api(url, gate=host_gate)
+    if host.removeprefix('www.') in SHOPIFY_CATALOG_ENDPOINTS or host in PIPEMOMENT_HOSTS:
+        if shopify.requested_variant(urlparse(url)) is None:
+            return {'url': url, 'fetch_ok': False, 'in_stock': False, 'price': '',
+                    'reason': 'shopify_variant_invalid'}
     if host in FOURNOGGINS_HOSTS:
         catalog_result = _crawl_shopify_via_catalog_json(
             url, 'fournoggins', gate=host_gate, policy=_resolve_host_policy(host, host_policy_overrides),

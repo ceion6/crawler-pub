@@ -130,6 +130,56 @@ class ShopifyCatalogTests(unittest.TestCase):
         self.assertFalse(first['fetch_ok'])
         self.assertEqual(second['reason'], 'seventycigars_catalog_http_403')
 
+    def test_conflicting_product_identity_on_next_page_is_unknown(self):
+        first_page = [product(f'blend-{i}') for i in range(250)]
+        first_page[0]['id'] = 11
+        conflicting = {**product('blend-0', available=False), 'id': 22}
+        with patch('runner.main.requests.get', side_effect=[
+            response(first_page), response([conflicting, product('later')]),
+        ]) as get, patch('runner.main.curl_requests.post') as post:
+            ambiguous = main.crawl_one({'url': 'https://4noggins.com/products/blend-0'})
+            unaffected = main.crawl_one({'url': 'https://4noggins.com/products/later'})
+            repeated = main.crawl_one({'url': 'https://4noggins.com/products/blend-0'})
+
+        self.assertEqual(ambiguous, repeated)
+        self.assertFalse(ambiguous['fetch_ok'])
+        self.assertNotIn('observed_at', ambiguous)
+        self.assertTrue(unaffected['fetch_ok'] and unaffected['in_stock'])
+        self.assertEqual(get.call_count, 2)
+        post.assert_not_called()
+
+    def test_ambiguous_variant_queries_are_rejected_without_fetching(self):
+        item = product('sample', available=True)
+        item['variants'].append({'id': 2, 'available': False, 'price': '25.00'})
+        with patch('runner.main.requests.get', return_value=response([item])) as get, \
+                patch('runner.main.curl_requests.post') as post:
+            for host in ('4noggins.com', 'pipemoment.com'):
+                for query in ('variant=1&variant=2', 'variant=', 'variant=invalid'):
+                    result = main.crawl_one({'url': f'https://{host}/products/sample?{query}'})
+                    self.assertFalse(result['fetch_ok'])
+                    self.assertNotIn('observed_at', result)
+        get.assert_not_called()
+        post.assert_not_called()
+
+    def test_duplicate_requested_variant_from_feed_is_not_trusted(self):
+        item = product('sample', available=True)
+        item['variants'].append({'id': 1, 'available': False, 'price': '25.00'})
+        with patch('runner.main.requests.get', return_value=response([item])) as get:
+            result = main.crawl_one({'url': 'https://4noggins.com/products/sample?variant=1'})
+        self.assertFalse(result['fetch_ok'])
+        self.assertNotIn('observed_at', result)
+        get.assert_called_once()
+
+    def test_conflicting_stock_for_same_product_on_one_page_is_not_trusted(self):
+        products = [{**product('sample', available=available), 'id': 1} for available in (True, False)]
+        with patch('runner.main.requests.get', return_value=response(products)) as get, \
+                patch('runner.main.curl_requests.post') as post:
+            result = main.crawl_one({'url': 'https://4noggins.com/products/sample'})
+        self.assertFalse(result['fetch_ok'])
+        self.assertEqual(result['reason'], 'fournoggins_catalog_ambiguous_product')
+        get.assert_called_once()
+        post.assert_not_called()
+
     def test_missing_catalog_handle_uses_existing_ucp_lookup(self):
         expected = {'url': 'https://4noggins.com/products/renamed', 'fetch_ok': True}
         with patch('runner.main.requests.get', return_value=response([product('other')])):
