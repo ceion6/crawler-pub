@@ -147,18 +147,6 @@ def test_task_history_price_is_not_used_when_current_html_has_no_price():
     assert 'price_observed_at' not in result
 
 
-def test_selenium_success_uses_same_stock_and_price_observation_time():
-    task = {'url': 'https://example.test/products/sample'}
-    observed_at = '2026-12-01T00:00:00Z'
-    with patch.object(main.STRATEGY_RUNTIME, 'requires_selenium', return_value=True), \
-            patch.object(main.STRATEGY_RUNTIME, 'evaluate', return_value={
-                'fetch_ok': True, 'in_stock': True, 'price': '$12.50', 'reason': '',
-            }), patch('runner.main._utc_observation_time', return_value=observed_at):
-        result = main.crawl_one(task)
-    assert result['observed_at'] == observed_at
-    assert result['price_observed_at'] == observed_at
-
-
 def test_task_page_reports_price_with_its_observation_time():
     task = {'url': 'https://example.test/products/sample'}
     observed_at = '2026-12-01T00:00:00Z'

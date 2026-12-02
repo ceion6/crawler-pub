@@ -510,7 +510,7 @@ def _crawl_one_with_gate(
     host_gate = host_gates.get(host) if host_gates else None
     if host in SKIPPED_HOSTS:
         return _build_skip_result(url, 'skipped_smokingpipes')
-    if host in PIPEUNCLE_HOSTS:
+    if (urlparse(url).hostname or '').rstrip('.') in PIPEUNCLE_HOSTS:
         return _crawl_pipeuncle_via_api(url, gate=host_gate)
     if host in FOURNOGGINS_HOSTS:
         catalog_result = _crawl_shopify_via_catalog_json(
@@ -594,10 +594,7 @@ def _crawl_one_with_gate(
 
     host_policy = _resolve_host_policy(host, host_policy_overrides)
     if STRATEGY_RUNTIME.requires_selenium(task):
-        result = STRATEGY_RUNTIME.evaluate(task, '')
-        if result.get('fetch_ok'):
-            return {'url': url, **result, 'observed_at': _utc_observation_time()}
-        return {'url': url, **result}
+        return {'url': url, **STRATEGY_RUNTIME.evaluate(task, '')}
 
     scraper = _build_http_client(host)
     try:

@@ -1,27 +1,14 @@
 import unittest
-from unittest.mock import patch
 
 from runner.strategy_runtime import StrategyRuntime
 
 
-class _FakeStrategy:
+class _BrowserStrategy:
     def requires_selenium(self):
         return True
 
     def fetch_with_selenium(self, url, driver_path, task):
-        assert task['name'] == 'Royal Jersey'
-        assert task['site'] == 'PipeUncle'
-        return {
-            'fetch_ok': True,
-            'in_stock': True,
-            'price': '$12.00',
-            'reason': '',
-        }
-
-
-class _FakeRegistry:
-    def get_strategy(self, url):
-        return _FakeStrategy()
+        raise AssertionError('the public runner must not start a browser')
 
 
 class _IncompletePageStrategy:
@@ -83,23 +70,15 @@ class _ExplicitCompletenessStrategy(_NoSpecificCompletenessStrategy):
 
 
 class StrategyRuntimeTests(unittest.TestCase):
-    def test_evaluate_normalizes_task_keys_for_selenium_strategy(self):
+    def test_evaluate_rejects_browser_strategy_without_parsing_html(self):
         runtime = StrategyRuntime()
-        runtime._registry = _FakeRegistry()
+        runtime._registry = _StaticRegistry(_BrowserStrategy())
+        task = {'url': 'https://example.test/products/sample'}
 
-        with patch('webdriver_manager.chrome.ChromeDriverManager.install', return_value='/tmp/chromedriver'):
-            result = runtime.evaluate(
-                {
-                    'url': 'https://www.pipeuncle.com/detail/goods?id=261',
-                    'product_name': 'Royal Jersey',
-                    'site_name': 'PipeUncle',
-                },
-                '',
-            )
-
-        self.assertTrue(result['fetch_ok'])
-        self.assertTrue(result['in_stock'])
-        self.assertEqual(result['price'], '$12.00')
+        self.assertTrue(runtime.requires_selenium(task))
+        self.assertEqual(runtime.evaluate(task, '<p>In stock</p>'), {
+            'fetch_ok': False, 'in_stock': False, 'price': '', 'reason': 'browser_strategy_unsupported',
+        })
 
     def test_evaluate_marks_incomplete_strategy_page_as_bad_fetch(self):
         runtime = StrategyRuntime()

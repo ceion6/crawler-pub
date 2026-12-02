@@ -181,19 +181,18 @@ class RunnerMainTests(unittest.TestCase):
 
     def test_crawl_one_short_circuits_http_for_selenium_strategy(self):
         task = {'url': 'https://selenium-only.example.test/product/1'}
+        failure = {'fetch_ok': False, 'in_stock': False, 'price': '', 'reason': 'browser_strategy_unsupported'}
 
         with patch.object(main.STRATEGY_RUNTIME, 'requires_selenium', return_value=True):
             with patch.object(
                 main.STRATEGY_RUNTIME,
                 'evaluate',
-                return_value={'fetch_ok': True, 'in_stock': True, 'price': '$9.99', 'reason': ''},
+                return_value=failure,
             ) as evaluate_mock:
                 with patch('runner.main.cloudscraper.create_scraper') as create_scraper_mock:
                     result = main.crawl_one(task)
 
-        self.assertTrue(result['fetch_ok'])
-        self.assertTrue(result['in_stock'])
-        self.assertEqual(result['price'], '$9.99')
+        self.assertEqual(result, {'url': task['url'], **failure})
         evaluate_mock.assert_called_once_with(task, '')
         create_scraper_mock.assert_not_called()
 
@@ -548,6 +547,14 @@ class RunnerMainTests(unittest.TestCase):
         requires_selenium_mock.assert_not_called()
         create_scraper_mock.assert_not_called()
         curl_get_mock.assert_called_once()
+
+    def test_pipeuncle_hostname_forms_still_use_the_api(self):
+        for authority in ('pipeuncle.com', 'www.pipeuncle.com:443', 'www.pipeuncle.com.'):
+            url = f'https://{authority}/detail/goods?id=261'
+            with self.subTest(authority=authority), \
+                    patch('runner.main._crawl_pipeuncle_via_api', return_value={'fetch_ok': True}) as api:
+                self.assertEqual(main.crawl_one({'url': url}), {'fetch_ok': True})
+                api.assert_called_once_with(url, gate=None)
 
     def test_crawl_one_maps_missing_pipeuncle_product_to_out_of_stock(self):
         task = {'url': 'https://www.pipeuncle.com/detail/goods?id=2239'}

@@ -176,7 +176,8 @@ class StrategyRuntime:
         url = normalized_task.get('url', '')
 
         if strategy.requires_selenium():
-            return self._evaluate_selenium(strategy, url, normalized_task)
+            return {'fetch_ok': False, 'in_stock': False, 'price': '',
+                    'reason': 'browser_strategy_unsupported'}
 
         soup = BeautifulSoup(html, 'lxml')
         text_content = soup.get_text(' ', strip=True).lower()
@@ -220,25 +221,3 @@ class StrategyRuntime:
             **stock_result,
             'price': price,
         }
-
-    def _evaluate_selenium(self, strategy, url: str, task: Dict) -> Dict:
-        """使用 webdriver-manager 自动获取 chromedriver，执行 Selenium 策略。"""
-        try:
-            from webdriver_manager.chrome import ChromeDriverManager
-            from selenium.webdriver.chrome.service import Service as ChromeService
-            driver_path = ChromeDriverManager().install()
-        except Exception as exc:
-            warn(f'chromedriver 获取失败: {exc}')
-            return {'fetch_ok': False, 'in_stock': False, 'price': '', 'reason': f'chromedriver_install_failed:{type(exc).__name__}'}
-
-        try:
-            result = strategy.fetch_with_selenium(url, driver_path, task)
-            return {
-                'fetch_ok': bool(result.get('fetch_ok', False)),
-                'in_stock': bool(result.get('in_stock', False)),
-                'price': result.get('price', '') or '',
-                'reason': result.get('reason', '') or '',
-            }
-        except Exception as exc:
-            warn(f'Selenium 策略执行失败 url={url}: {exc}')
-            return {'fetch_ok': False, 'in_stock': False, 'price': '', 'reason': f'selenium_error:{type(exc).__name__}'}
