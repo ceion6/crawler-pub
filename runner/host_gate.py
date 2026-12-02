@@ -15,6 +15,7 @@ from runner.safe_logger import warn
 
 
 TRANSIENT_STATUS_CODES = {408, 425, 429, 500, 502, 503, 504}
+DEFAULT_RATE_LIMIT_COOLDOWN_SECONDS = 60
 
 
 @dataclass(frozen=True)
@@ -73,12 +74,25 @@ class HostGate:
         if response.status_code not in TRANSIENT_STATUS_CODES:
             return
         retry_after = _retry_after_seconds(response)
-        if retry_after is None or retry_after <= self._policy.backoff_cap_seconds:
+        short_rate_limit = False
+        if response.status_code == 429:
+            if retry_after is None:
+                retry_after = DEFAULT_RATE_LIMIT_COOLDOWN_SECONDS
+            elif retry_after == 0:
+                return
+            else:
+                short_rate_limit = retry_after <= self._policy.backoff_cap_seconds
+        elif retry_after is None or retry_after <= self._policy.backoff_cap_seconds:
             return
         with self._interval_lock:
-            self._cooldown_until = max(self._cooldown_until, time.monotonic() + retry_after)
-            self._cooldown_status = response.status_code
-        self.check_cooldown()
+            deadline = time.monotonic() + retry_after
+            if deadline > self._cooldown_until:
+                self._cooldown_until = deadline
+                self._cooldown_status = response.status_code
+        # The triggering request can use its existing short retry. Other work
+        # for the host must observe the deadline as soon as the response arrives.
+        if not short_rate_limit:
+            self.check_cooldown()
 
     def acquire(self) -> None:
         self._semaphore.acquire()

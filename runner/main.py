@@ -255,12 +255,13 @@ def _fetch_pipeuncle_via_api(url: str, gate: Optional[HostGate] = None) -> Dict:
             'price': '',
             'reason': f'pipeuncle_api_exception:{type(exc).__name__}',
         }
+    else:
+        if gate is not None:
+            gate.observe_response(response)
     finally:
         if gate is not None:
             gate.release()
 
-    if gate is not None:
-        gate.observe_response(response)
     if response.status_code != 200:
         return {
             'url': url,

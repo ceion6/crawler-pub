@@ -1,5 +1,7 @@
 from collections import Counter
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
+
+import pytest
 
 from runner import main
 
@@ -56,6 +58,59 @@ def test_404_is_per_product_and_new_run_can_probe_maintenance_host():
     assert scraper.get.call_count == 2
     fresh = config()
     assert not fresh.host_gates
+
+
+@pytest.mark.parametrize('retry_after', [None, 'invalid'])
+def test_429_without_wait_pauses_same_host_across_aliases_and_pages(retry_after):
+    run = config()
+    scraper = Mock()
+    scraper.get.side_effect = [response(429, retry_after), response(), response()]
+    with patch('runner.main._build_http_client', return_value=scraper), \
+            patch.object(main.STRATEGY_RUNTIME, 'requires_selenium', return_value=False), \
+            patch.object(main.STRATEGY_RUNTIME, 'evaluate', return_value={}), \
+            patch('runner.host_gate.time.monotonic', return_value=100) as clock, \
+            patch('runner.main.time.sleep') as sleep:
+        first = main.crawl_all([{'url': 'https://limited.test/a'}], 1, host_gates=run.host_gates)[0]
+        same = main.crawl_all([{'url': 'https://www.limited.test/b'}], 1, host_gates=run.host_gates)[0]
+        other = main.crawl_all([{'url': 'https://healthy.test/a'}], 1, host_gates=run.host_gates)[0]
+        assert scraper.get.call_count == 2
+        assert first['reason'] == same['reason'] == 'host_cooldown:http_429'
+        assert first['fetch_ok'] is same['fetch_ok'] is False
+        assert first['retry_after_seconds'] == same['retry_after_seconds'] == 60
+        assert other['fetch_ok'] is True
+
+        clock.return_value = 160
+        resumed = main.crawl_all([{'url': 'https://limited.test/c'}], 1, host_gates=run.host_gates)[0]
+        assert resumed['fetch_ok'] is True
+        assert scraper.get.call_count == 3
+        sleep.assert_not_called()
+
+
+def test_short_retry_after_on_429_is_shared_without_aborting_the_current_retry():
+    gate = main.HostGate(main.HostPolicy())
+    with patch('runner.host_gate.time.monotonic', return_value=100) as clock:
+        gate.observe_response(response(429, '7'))
+        with pytest.raises(main.HostCooldown) as paused:
+            gate.check_cooldown()
+        assert paused.value.status_code == 429
+        assert paused.value.remaining == 7
+        clock.return_value = 107
+        gate.check_cooldown()
+
+
+def test_shopify_records_a_rate_limit_before_releasing_the_host_gate():
+    task = {'url': 'https://4noggins.com/products/sample'}
+    gate = Mock(spec=main.HostGate)
+    reply = response(429)
+    gate.observe_response.side_effect = main.HostCooldown(429, 60)
+    with patch.dict(main._shopify_catalog_cache, {}, clear=True), \
+            patch('runner.main.requests.get', return_value=reply) as get:
+        result = main.crawl_one(task, host_gates={'4noggins.com': gate})
+
+    assert result['reason'] == 'host_cooldown:http_429'
+    assert result['fetch_ok'] is False
+    assert get.call_count == 1
+    assert gate.mock_calls == [call.check_cooldown(), call.acquire(), call.observe_response(reply), call.release()]
 
 
 def test_host_summary_keeps_cooldown_failures_visible(tmp_path, monkeypatch):

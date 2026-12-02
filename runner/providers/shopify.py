@@ -55,11 +55,12 @@ def _load_shopify_catalog(ctx,
                         time.sleep(ctx._compute_retry_delay(attempt, policy))
                         continue
                     break
+                else:
+                    if gate is not None:
+                        gate.observe_response(response)
                 finally:
                     if gate is not None:
                         gate.release()
-                if gate is not None:
-                    gate.observe_response(response)
                 if response.status_code in ctx.TRANSIENT_STATUS_CODES and attempt < policy.max_attempts:
                     time.sleep(ctx._compute_retry_delay(attempt, policy, response=response))
                     continue
@@ -199,12 +200,13 @@ def _crawl_shopify_via_ucp(ctx,
                 'price': '',
                 'reason': f'{reason_prefix}_api_exception:{type(exc).__name__}',
             }
+        else:
+            if gate is not None:
+                gate.observe_response(response)
         finally:
             if gate is not None:
                 gate.release()
 
-        if gate is not None:
-            gate.observe_response(response)
         if response.status_code in ctx.TRANSIENT_STATUS_CODES and attempt < request_policy.max_attempts:
             time.sleep(ctx._compute_retry_delay(attempt, request_policy, response=response))
             continue

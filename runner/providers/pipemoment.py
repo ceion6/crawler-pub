@@ -32,12 +32,13 @@ def _get_pipemoment_json(ctx,
                 time.sleep(ctx._compute_retry_delay(attempt, request_policy))
                 continue
             return None
+        else:
+            if gate is not None:
+                gate.observe_response(response)
         finally:
             if gate is not None:
                 gate.release()
 
-        if gate is not None:
-            gate.observe_response(response)
         if (
             response.status_code in ctx.TRANSIENT_STATUS_CODES
             and attempt < request_policy.max_attempts
