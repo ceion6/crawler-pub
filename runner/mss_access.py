@@ -179,10 +179,12 @@ def is_canonical_product_url(source, target):
         return False
     if old_path == new_path:
         return True
-    # The site redirects its former two-part product address to exactly the
-    # same packaged product slug at the root. Do not guess renamed slugs.
-    return (old_path == '/buy-pipe-tobacco-mysmokingshop' + new_path and
-            re.fullmatch(r'/[A-Za-z0-9][A-Za-z0-9._~-]*', new_path) is not None)
+    # The legacy category moved to root-level URLs; the merchant may also
+    # canonicalize ASCII letter case while preserving the complete pack slug.
+    category, _, slug = old_path.rpartition('/')
+    return (category == '/buy-pipe-tobacco-mysmokingshop' and slug.isascii() and
+            re.fullmatch(r'/[A-Za-z0-9][A-Za-z0-9._~-]*', new_path) is not None and
+            slug.lower() == new_path[1:].lower())
 
 
 def _canonical_redirect(url, response):

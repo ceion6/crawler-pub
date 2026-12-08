@@ -182,10 +182,11 @@ def test_same_origin_relative_product_redirect_reuses_policy_and_detects_loop():
     assert [c.args[0] for c in session.get.call_args_list] == [ROBOTS, URL, URL + '/']
 
 
-def test_legacy_shop_category_redirect_keeps_exact_pack_slug_and_query():
+@pytest.mark.parametrize('legacy_slug', ['test-product-50g-tin', 'Test-Product-50G-Tin'])
+def test_legacy_shop_category_redirect_keeps_exact_pack_slug_and_query(legacy_slug):
     origin = 'https://www.mysmokingshop.co.uk'
     item = '/test-product-50g-tin'
-    url = origin + '/buy-pipe-tobacco-mysmokingshop' + item + '?variant=1'
+    url = origin + '/buy-pipe-tobacco-mysmokingshop/' + legacy_slug + '?variant=1'
     dest = origin + item + '/?variant=1'
     session = Mock()
     product = reply(200, '<html></html>')
@@ -194,7 +195,18 @@ def test_legacy_shop_category_redirect_keeps_exact_pack_slug_and_query():
     assert mss_access.get_product(session, url, None).url == dest
     assert mss_access.is_canonical_product_url(url, dest)
     for wrong in (dest.replace('50g', '100g'), dest.replace('variant=1', 'variant=2'),
-                  dest.replace('test-product', 'other-product'), dest.replace(item, '/items' + item)):
+                  dest.replace('test-product', 'other-product'), dest.replace('test-product', 'testproduct'),
+                  dest.replace('50g-tin', '50g-pouch'), dest.replace('tin', 'tin-2pk'),
+                  dest.replace('variant', 'Variant'), dest.replace(item, '/items' + item)):
         assert not mss_access.is_canonical_product_url(url, wrong)
     assert not mss_access.is_canonical_product_url(url.replace('buy-pipe-tobacco-mysmokingshop', 'other'), dest)
     assert not mss_access.is_canonical_product_url(dest, url)
+
+
+def test_ascii_case_rule_applies_only_to_the_exact_migration():
+    origin = 'https://mysmokingshop.co.uk'
+    category = origin + '/buy-pipe-tobacco-mysmokingshop'
+    canonical = origin + '/k-blend-50g'
+    assert not mss_access.is_canonical_product_url(category + '/K-blend-50g', canonical)
+    assert not mss_access.is_canonical_product_url(category.upper() + '/K-blend-50g', canonical)
+    assert not mss_access.is_canonical_product_url(origin + '/K-blend-50g', canonical)

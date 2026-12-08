@@ -126,22 +126,25 @@ def _detail_result(soup, products, base, target):
         offer = product.get('offers')
         if (isinstance(offer, dict) and offer.get('@type') == 'Offer'
                 and isinstance(offer.get('url'), str) and _identity(offer['url']) == target
-                and isinstance(product.get('name'), str) and product['name'].casefold().split() == title):
+                and isinstance(product.get('name'), str)
+                and product['name'].replace('&amp;', '&').casefold().split() == title):
             offers.append(offer)
     if len(offers) != 1:
         return failure
     offer = offers[0]
 
     stocks = details[0].select('.product-price-group .product-stock')
-    availability = {'https://schema.org/InStock': ('in-stock', 'in stock', True),
-                    'https://schema.org/OutOfStock': ('out-of-stock', 'out of stock', False)}
+    availability = {
+        'https://schema.org/InStock': ('in-stock', {'availability: in stock'}, True),
+        'https://schema.org/OutOfStock': ('out-of-stock', {'availability: out of stock', 'availability: outofstock'}, False),
+    }
     evidence = availability.get(str(offer.get('availability')))
     if len(stocks) != 1 or evidence is None:
         return {**failure, 'reason': 'mss_stock_unconfirmed'}
-    css, label, stock = evidence
+    css, labels, stock = evidence
     stock_text = ' '.join(stocks[0].stripped_strings).casefold().split()
     classes = set(stocks[0].get('class', [])) & {'in-stock', 'out-of-stock'}
-    if classes != {css} or ' '.join(stock_text) != 'availability: ' + label:
+    if classes != {css} or ' '.join(stock_text) not in labels:
         return {**failure, 'reason': 'mss_stock_unconfirmed'}
 
     prices = details[0].select('.product-price-group .product-price')

@@ -96,8 +96,9 @@ def test_merchant_relocation_verifies_only_main_offer_and_visible_product():
     assert result['observed_at'] == result['price_observed_at']
 
 
-def test_matching_detail_can_confirm_explicit_unavailability():
-    markup = DETAIL.replace('in-stock', 'out-of-stock').replace('In Stock', 'Out Of Stock').replace(
+@pytest.mark.parametrize('display', ['Out Of Stock', 'OutOfStock'])
+def test_matching_detail_can_confirm_explicit_unavailability(display):
+    markup = DETAIL.replace('in-stock', 'out-of-stock').replace('In Stock', display).replace(
         'schema.org/InStock', 'schema.org/OutOfStock')
     result = fetch(markup, source_url=LEGACY_URL, final_url=DETAIL_URL)
     assert result['fetch_ok'] and not result['in_stock'] and result['price'] == '£24.99'
@@ -113,6 +114,7 @@ def test_matching_detail_can_confirm_explicit_unavailability():
      'mss_product_identity_unconfirmed'),
     ('schema.org/InStock', 'schema.org/PreOrder', 'mss_stock_unconfirmed'),
     ('>In Stock<', '>Out Of Stock<', 'mss_stock_unconfirmed'),
+    ('>In Stock<', '>OutOfStock<', 'mss_stock_unconfirmed'),
     ('product-stock in-stock', 'product-stock in-stock out-of-stock', 'mss_stock_unconfirmed'),
     ('£24.99', '£23.00', 'mss_price_unconfirmed'),
     ('"GBP"', '"USD"', 'mss_price_unconfirmed'),
@@ -135,3 +137,17 @@ def test_template_or_recommendation_cannot_supply_main_product_schema(wrapper):
     markup = DETAIL[:start] + wrapper.format(DETAIL[start:end]) + DETAIL[end:]
     result = fetch(markup, source_url=LEGACY_URL, final_url=DETAIL_URL)
     assert not result['fetch_ok'] and result['reason'] == 'mss_product_identity_unconfirmed'
+
+
+@pytest.mark.parametrize('schema_pack, confirmed', [('5 x 50g Tins', True), ('50g Tin', False)])
+def test_schema_ampersand_preserves_full_pack_identity(schema_pack, confirmed):
+    markup = DETAIL.replace('<h1>Example Mixture 50g Tin', '<h1>Example &amp; Co 5 x 50g Tins')
+    markup = markup.replace('"name":"Example Mixture 50g Tin"', f'"name":"Example &amp; Co {schema_pack}"')
+    new_slug = 'example-and-co-5-x-50g-tins'
+    old_slug = 'example-mixture-50g-tin'
+    markup = markup.replace(old_slug, new_slug)
+    result = fetch(markup, source_url=LEGACY_URL.replace(old_slug, new_slug),
+                   final_url=DETAIL_URL.replace(old_slug, new_slug))
+    assert result['fetch_ok'] is confirmed
+    if not confirmed:
+        assert result['reason'] == 'mss_product_identity_unconfirmed'
