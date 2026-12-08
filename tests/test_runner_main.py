@@ -143,7 +143,7 @@ class RunnerMainTests(unittest.TestCase):
         self.assertEqual(client, 'curl-session')
         curl_session_mock.assert_called_once()
 
-    def test_request_with_headers_retries_alternate_impersonation_for_cgars_403(self):
+    def test_request_with_headers_returns_first_http_denial(self):
         scraper = Mock()
         scraper.get.side_effect = [
             FakeResponse(403, '<html>blocked</html>'),
@@ -157,8 +157,8 @@ class RunnerMainTests(unittest.TestCase):
             use_impersonation=True,
         )
 
-        self.assertEqual(response.status_code, 200)
-        self.assertEqual(scraper.get.call_count, 2)
+        self.assertEqual(response.status_code, 403)
+        scraper.get.assert_called_once()
 
     def test_request_with_headers_skips_unsupported_impersonation_profile(self):
         scraper = Mock()

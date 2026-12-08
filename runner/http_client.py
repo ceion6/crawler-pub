@@ -55,19 +55,13 @@ def request_with_headers(scraper, url: str, headers: Dict[str, str],
         for candidate in HOST_IMPERSONATION_FALLBACKS.get(host, ()):
             if candidate not in variants:
                 variants.append(candidate)
-        response = None
         last_exception = None
         for candidate in variants:
             try:
-                response = scraper.get(url, timeout=20, headers=request_headers, impersonate=candidate)
+                return scraper.get(url, timeout=20, headers=request_headers, impersonate=candidate)
             except Exception as exc:
                 last_exception = exc
                 warn(f'TLS impersonation profile failed host={host} profile={candidate} exception={type(exc).__name__}')
-                continue
-            if response.status_code != 403:
-                return response
-        if response is not None:
-            return response
         if last_exception is not None:
             raise last_exception
         raise RuntimeError('all_impersonation_profiles_failed')

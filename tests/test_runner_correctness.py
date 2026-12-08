@@ -425,3 +425,30 @@ def test_invalid_price_stays_empty_in_stock_receipt(price):
 def test_positive_quotes_keep_provider_format_and_timestamp(price):
     result = main._with_price_observation({'price': price, 'fetch_ok': True, 'observed_at': 'now'})
     assert result['price'] == price and result['price_observed_at'] == 'now'
+
+
+def test_crawl_one_stops_on_first_explicit_forbidden_response():
+    session = Mock()
+    denied = Mock(status_code=403, headers={})
+
+    def first_response_only(*args, **kwargs):
+        if session.get.call_count > 1:
+            raise AssertionError('request after explicit refusal')
+        return denied
+
+    session.get.side_effect = first_response_only
+    host = 'retailer.example.test'
+    task = {'url': f'https://{host}/fixture', 'in_stock': True, 'price': '£12.00'}
+    with patch.object(main, 'TLS_IMPERSONATION_HOSTS', {host}), \
+            patch.dict(main.http_client.HOST_IMPERSONATION_FALLBACKS, {host: ('fixture',)}), \
+            patch.object(main, '_build_http_client', return_value=session), \
+            patch.object(main.STRATEGY_RUNTIME, 'requires_selenium', return_value=False), \
+            patch.object(main.STRATEGY_RUNTIME, 'evaluate') as parse:
+        result = main.crawl_one(task)
+
+    session.get.assert_called_once()
+    parse.assert_not_called()
+    assert result['fetch_ok'] is False
+    assert result['reason'] == 'http_403'
+    assert not result.get('price')
+    assert 'observed_at' not in result and 'price_observed_at' not in result
