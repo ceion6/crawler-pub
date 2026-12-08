@@ -1,5 +1,5 @@
 import os
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Tuple
 
 from runner.auth_client import signed_post
 from runner.safe_logger import warn
@@ -13,6 +13,7 @@ def pull_task_page(
     source_mode: str = 'all',
     *,
     after_url: Optional[str] = None,
+    catalog_shard: Optional[Tuple[int, int]] = None,
 ) -> Dict:
     base_url = os.environ['MONITOR_API_BASE_URL'].rstrip('/')
     url = f'{base_url}/internal/monitor/pull-tasks'
@@ -25,6 +26,8 @@ def pull_task_page(
     }
     if after_url is not None:
         payload['after_url'] = after_url
+    if catalog_shard is not None:
+        payload['catalog_shard_v1'] = list(catalog_shard)
     response = signed_post(url, payload, timeout=30)
     response.raise_for_status()
     try:
@@ -39,6 +42,12 @@ def pull_task_page(
         for task in tasks
     ):
         raise RuntimeError('拉取任务响应无效：任务列表格式错误')
+    if 'catalog_shard_v1' in page:
+        echo = page['catalog_shard_v1']
+        if (catalog_shard is None or after_url is None or 'next_after_url' not in page
+                or not isinstance(echo, list) or any(type(item) is not int for item in echo)
+                or tuple(echo) != catalog_shard):
+            raise RuntimeError('拉取任务响应无效：服务端分片不匹配')
     if after_url is not None and 'next_after_url' in page:
         _validate_cursor_page(tasks, limit, after_url, page['next_after_url'])
     if page.get('refresh_status') == 'previous_targets':

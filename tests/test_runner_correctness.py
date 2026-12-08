@@ -307,3 +307,70 @@ def test_pipeuncle_uses_supported_default_tls_profile():
             patch('runner.main.curl_requests.get', return_value=response) as get:
         main._fetch_pipeuncle_via_api('https://www.pipeuncle.com/detail/goods?id=1')
     assert get.call_args.kwargs['impersonate'] == 'chrome'
+
+
+def test_verified_stock_survives_malformed_optional_currency():
+    task = {'url': 'https://4noggins.com/products/sample-blend'}
+    response = Mock(status_code=200, headers={})
+    response.json.return_value = {'result': {'structuredContent': {'products': [{
+        'handle': 'sample-blend',
+        'variants': [{'availability': {'available': True},
+                      'price': {'amount': 1250, 'currency': {'code': 'USD'}}}],
+    }]}}}
+    with patch.object(main, '_crawl_shopify_via_catalog_json', return_value=None), \
+            patch('runner.main.curl_requests.post', return_value=response):
+        observation = main.crawl_one(task)
+
+    assert observation['fetch_ok'] is True
+    assert observation['in_stock'] is True
+    assert observation['price'] == ''
+    assert 'price_observed_at' not in observation
+
+
+def test_task_data_error_preserves_results_and_flags_run_after_reporting():
+    tasks = [{'url': f'https://fixture.test/item-{i:03d}'} for i in range(100)]
+    config = main.RunConfig(['low'], 'catalog', 'catalog', 50, 12, False, 1, 0)
+
+    def collect(task, *_):
+        if task == tasks[42]:
+            raise ValueError('sensitive upstream payload')
+        return {'url': task['url'], 'fetch_ok': True, 'in_stock': True,
+                'price': '$1.00', 'observed_at': '2026-12-01T00:00:00Z'}
+
+    pages = [{'tasks': tasks[:50]}, {'tasks': tasks[50:]}, {'tasks': []}]
+    with patch.object(main.STRATEGY_RUNTIME, 'load'), \
+            patch.object(main, '_load_run_config', return_value=config), \
+            patch.object(main, 'pull_task_page', side_effect=pages), \
+            patch.object(main, '_crawl_one_with_gate', side_effect=collect), \
+            patch.object(main, 'report_results', return_value={'updated': 50}) as report:
+        with pytest.raises(RuntimeError, match='task_data_errors:1'):
+            main.main()
+    assert report.call_count == 2
+    rows = [row for call in report.call_args_list for row in call.kwargs['results']]
+    assert len(rows) == 100
+    assert {row['url'] for row in rows} == {task['url'] for task in tasks}
+    assert sum(row['fetch_ok'] for row in rows) == 99
+    failure = next(row for row in rows if row['url'] == tasks[42]['url'])
+    assert failure == {'url': tasks[42]['url'], 'fetch_ok': False, 'in_stock': False,
+                       'price': '', 'reason': 'task_data_error:ValueError'}
+
+
+def test_worker_resource_failure_propagates():
+    with patch.object(main, '_crawl_one_with_gate', side_effect=MemoryError):
+        with pytest.raises(MemoryError):
+            main.crawl_all([{'url': 'https://fixture.test/product'}], max_workers=1)
+
+
+@pytest.mark.parametrize('first_response', [Mock(status_code=503, headers={}), CurlRequestsError('network')])
+def test_retry_warning_keeps_target_path_and_query_private(first_response):
+    task = {'url': 'https://example.test/private-product?ref=private-value'}
+    policy = main.HostPolicy(max_attempts=2)
+    scraper = Mock()
+    scraper.get.side_effect = [first_response, Mock(status_code=404)]
+    with patch.object(main, '_build_http_client', return_value=scraper), \
+            patch.object(main.time, 'sleep'), patch.object(main, 'warn') as warn:
+        result = main.crawl_one(task, host_policy_overrides={'example.test': policy})
+    assert result['reason'] == 'http_404'
+    warning = warn.call_args.args[0]
+    assert 'example.test' in warning
+    assert 'private-product' not in warning and 'private-value' not in warning

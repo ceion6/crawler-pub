@@ -96,8 +96,8 @@ class GuardDiagnostics:
         with self._lock:
             self._counts.clear()
 
-    def record(self, url: str, html: str) -> None:
-        category, location = _category_and_location(html)
+    def record(self, url: str, html: str, *, header_challenge=False) -> None:
+        category, location = ('cf_mitigated', 'header') if header_challenge else _category_and_location(html)
         key = (_safe_host(url), category, location, _size_bucket(len(html)))
         with self._lock:
             self._counts[key] += 1

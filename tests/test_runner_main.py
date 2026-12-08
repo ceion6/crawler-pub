@@ -594,7 +594,7 @@ class RunnerMainTests(unittest.TestCase):
                     with patch('runner.main.warn') as warn_mock:
                         totals = main._process_task_page('run-1', 'low', config, 0, 0, [{'url': 'https://example.test'}])
 
-        report_mock.assert_called_once_with(run_id='run-1', results=results[1:], result_mode='subscription')
+        report_mock.assert_called_once_with(run_id='run-1', results=results[1:], result_mode='subscription', replay_safe=False)
         self.assertEqual(totals['total'], 3)
         self.assertEqual(totals['reported'], 2)
         self.assertEqual(totals['failed'], 1)
@@ -652,7 +652,7 @@ class RunnerMainTests(unittest.TestCase):
         task_c = {'url': 'https://example.test/c'}
 
         pull_side_effect = [
-            {'tasks': [task_a, task_b]},
+            {'tasks': [task_a, task_b], 'report_replay_safe': True},
             {'tasks': []},
             {'tasks': [task_c]},
         ]
@@ -694,6 +694,7 @@ class RunnerMainTests(unittest.TestCase):
         self.assertEqual(pull_mock.call_count, 3)
         self.assertEqual(crawl_mock.call_count, 2)
         self.assertEqual(report_mock.call_count, 2)
+        self.assertEqual([c.kwargs['replay_safe'] for c in report_mock.call_args_list], [True, False])
         warn_mock.assert_not_called()
 
         first_call = pull_mock.call_args_list[0].kwargs
@@ -749,11 +750,43 @@ class RunnerMainTests(unittest.TestCase):
             '', outside_shard['url'], inside_shard['url'], '',
         ])
         self.assertEqual([row['offset'] for row in requests], [0, 0, 0, 0])
+        self.assertEqual(requests[0]['catalog_shard_v1'], [config.shard_total, config.shard_index])
+        self.assertTrue(all('catalog_shard_v1' not in row for row in requests[1:]))
         self.assertEqual([row['refresh'] for row in requests], [True, False, False, False])
         self.assertEqual([row['tier'] for row in requests], ['low', 'low', 'low', 'high'])
         self.assertTrue(all(row['source_mode'] == 'catalog' for row in requests))
         self.assertEqual(crawl_mock.call_args.args[0], [inside_shard])
         self.assertEqual(report_mock.call_count, 1)
+
+    def test_verified_server_shard_persists_across_tiers_and_rejects_drift(self):
+        config = main.RunConfig(['low', 'high'], 'catalog', 'catalog', 2, 4, False, 3, 1)
+        inside = next({'url': f'https://example.test/{i}'} for i in range(15)
+                      if main._task_belongs_to_shard({'url': f'https://example.test/{i}'}, 3, 1))
+        outside = next({'url': f'https://example.test/{i}'} for i in range(15)
+                       if not main._task_belongs_to_shard({'url': f'https://example.test/{i}'}, 3, 1))
+        accepted = {'status': 'ok', 'tasks': [inside], 'next_after_url': None, 'catalog_shard_v1': [3, 1]}
+        empty = dict(accepted, tasks=[])
+        cases = [(empty, None), (dict(empty, catalog_shard_v1=[3, 0]), '服务端分片不匹配'),
+                 (dict(empty, catalog_shard_v1=[3, True]), '服务端分片不匹配'),
+                 (dict(empty, tasks=[outside]), '分片包含错误的任务'),
+                 ({'status': 'ok', 'tasks': [], 'next_after_url': None}, '服务端丢失分片确认')]
+        for second_page, error in cases:
+            with self.subTest(second_page=second_page), ExitStack() as stack:
+                stack.enter_context(patch.dict('os.environ', {'MONITOR_API_BASE_URL': 'https://example.test'}))
+                stack.enter_context(patch.object(main, '_load_run_config', return_value=config))
+                stack.enter_context(patch.object(main.STRATEGY_RUNTIME, 'load'))
+                post = stack.enter_context(patch('runner.task_client.signed_post'))
+                post.return_value.json.side_effect = [accepted, second_page]
+                crawl = stack.enter_context(patch.object(main, 'crawl_all', return_value=[
+                    {**inside, 'fetch_ok': True, 'in_stock': True}]))
+                stack.enter_context(patch.object(main, 'report_results', return_value={'updated': 1}))
+                if error:
+                    with self.assertRaisesRegex(RuntimeError, error):
+                        main.main()
+                else:
+                    main.main()
+                self.assertEqual([c.args[1]['catalog_shard_v1'] for c in post.call_args_list], [[3, 1], [3, 1]])
+                self.assertEqual(crawl.call_count, 1)
 
     def test_main_fails_if_cursor_field_disappears_before_next_tier(self):
         config = main.RunConfig(['low', 'high'], 'subscription', 'subscription', 1, 4, True, 1, 0)

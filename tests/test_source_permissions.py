@@ -32,7 +32,7 @@ class SourcePermissionTests(unittest.TestCase):
             totals = main._process_task_page('sample-run', 'low', config, 0, 0, [paused, other])
 
         self.assertEqual(fetch.call_args.args[0], other)
-        report.assert_called_once_with(run_id='sample-run', results=[observed], result_mode='catalog')
+        report.assert_called_once_with(run_id='sample-run', results=[observed], result_mode='catalog', replay_safe=False)
         self.assertEqual(totals['total'], 2)
         self.assertEqual(totals['reported'], 1)
         self.assertEqual(totals['skipped'], 1)

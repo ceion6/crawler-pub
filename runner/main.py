@@ -8,7 +8,7 @@ import json
 import threading
 from collections import Counter, deque
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from typing import Dict, List, Optional, Tuple
 from urllib.parse import parse_qs, urlparse
@@ -34,7 +34,7 @@ from runner.http_client import (
     DEFAULT_REQUEST_HEADERS, HOST_IMPERSONATION_FALLBACKS, TLS_IMPERSONATION_HOSTS,
 )
 from runner.observations import JsonObservation
-from runner.providers import pipemoment, shopify
+from runner.providers import mysmokingshop, pipemoment, shopify
 from runner.safe_logger import error, info, warn
 from runner.strategy_runtime import StrategyRuntime, generic_stock_result
 from runner.task_client import pull_task_page
@@ -113,6 +113,7 @@ class RunConfig:
     shard_total: int
     shard_index: int
     host_gates: Dict[str, 'HostGate'] = field(default_factory=dict, compare=False, repr=False)
+    report_replay_safe: bool = False
 
 
 def _utc_observation_time() -> str:
@@ -154,12 +155,14 @@ def _format_shopify_catalog_price(value, host: str) -> str:
 
 
 def _format_ucp_price(amount, currency: str = 'USD', divisor: float = 1.0) -> str:
+    if not isinstance(currency, str) or not re.fullmatch('[A-Za-z]{3}', currency):
+        return ''
     try:
         numeric = float(amount) / 100 / divisor
     except (TypeError, ValueError, ZeroDivisionError):
         return ''
 
-    currency = (currency or 'USD').upper()
+    currency = currency.upper()
     symbol = {
         'USD': '$',
         'GBP': '£',
@@ -452,6 +455,8 @@ def _request_with_headers(scraper, url: str, headers: Dict[str, str], use_impers
 
 
 def _request_once(scraper, url: str, gate: Optional[HostGate], headers: Optional[Dict[str, str]] = None):
+    if http_client.mss_access.is_mss_authority(_normalize_host(url)):
+        return http_client.mss_access.get_product(scraper, url, gate)
     request_headers = headers or {}
     use_impersonation = _normalize_host(url) in TLS_IMPERSONATION_HOSTS
     if gate is None:
@@ -496,6 +501,10 @@ def crawl_one(
         return {'url': task.get('url', ''), 'fetch_ok': False, 'in_stock': False, 'price': '',
                 'reason': f'host_cooldown:http_{exc.status_code}',
                 'retry_after_seconds': round(exc.remaining, 1)}
+    except (ValueError, TypeError, AttributeError, LookupError, ArithmeticError) as exc:
+        # Isolate malformed product data, then flag the run after its other pages are recorded.
+        return {'url': url, 'fetch_ok': False, 'in_stock': False, 'price': '',
+                'reason': f'task_data_error:{type(exc).__name__[:64]}'}
 
 
 def _crawl_one_with_gate(
@@ -612,7 +621,7 @@ def _crawl_one_with_gate(
                         delay = _compute_retry_delay(attempt, host_policy, response=response)
                         warn(
                             f'请求返回 {response.status_code}，准备重试 host={host} '
-                            f'attempt={attempt}/{host_policy.max_attempts} delay={delay:.1f}s url={url}'
+                            f'attempt={attempt}/{host_policy.max_attempts} delay={delay:.1f}s'
                         )
                         time.sleep(delay)
                         continue
@@ -632,15 +641,19 @@ def _crawl_one_with_gate(
                 verify_document = (not challenged and host.removeprefix('www.') in
                                    {'cgarsltd.co.uk', 'gqtobaccos.com'}
                                    and has_script_only_platform_reference(html))
-                guard_reason = ('suspicious_page' if challenged else
-                                _html_guard_reason(html, script_only_platform_reference=verify_document))
+                is_mss = host.removeprefix('www.') == 'mysmokingshop.co.uk'
+                passive_mss = is_mss and not mitigation and mysmokingshop.has_passive_site_script(html)
+                guard_reason = ('suspicious_page' if challenged else _html_guard_reason(
+                    html, script_only_platform_reference=verify_document or passive_mss))
                 if guard_reason:
                     if guard_reason == 'suspicious_page':
-                        _guard_diagnostics.record(url, html)
+                        _guard_diagnostics.record(url, html, header_challenge=challenged)
                     return {'url': url, 'fetch_ok': False, 'in_stock': False,
                             'price': '', 'reason': guard_reason}
                 observed_at = _utc_observation_time()
-                if verify_document:
+                if is_mss:
+                    result = mysmokingshop.evaluate(url, response.url, html, passive_mss)
+                elif verify_document:
                     result = STRATEGY_RUNTIME.evaluate(task, html, require_product_document=True)
                     if not result or not result.get('fetch_ok'):
                         _guard_diagnostics.record(url, html)
@@ -654,6 +667,8 @@ def _crawl_one_with_gate(
                 if result.get('fetch_ok'):
                     return {'url': url, **result, 'observed_at': observed_at}
                 return {'url': url, **result}
+            except http_client.mss_access.SourcePolicyError as exc:
+                return {'url': url, 'fetch_ok': False, 'in_stock': False, 'price': '', 'reason': str(exc)}
             except HostCooldown:
                 raise
             except Exception as exc:
@@ -661,7 +676,7 @@ def _crawl_one_with_gate(
                     delay = _compute_retry_delay(attempt, host_policy)
                     warn(
                         f'请求异常，准备重试 host={host} exception={type(exc).__name__} '
-                        f'attempt={attempt}/{host_policy.max_attempts} delay={delay:.1f}s url={url}'
+                        f'attempt={attempt}/{host_policy.max_attempts} delay={delay:.1f}s'
                     )
                     time.sleep(delay)
                     continue
@@ -843,8 +858,11 @@ def _log_issue_summary(scope: str, run_id: str, tier: str, source_mode: str, pag
     )
 
 
-def _process_task_page(run_id: str, tier: str, config: RunConfig, page_index: int, offset: int, tasks: List[Dict]) -> Dict[str, object]:
+def _process_task_page(run_id: str, tier: str, config: RunConfig, page_index: int, offset: int, tasks: List[Dict],
+                       *, server_sharded: bool = False) -> Dict[str, object]:
     filtered_tasks = _filter_tasks_for_shard(tasks, config.shard_total, config.shard_index)
+    if server_sharded and len(filtered_tasks) != len(tasks):
+        raise RuntimeError('拉取任务响应无效：分片包含错误的任务')
     info(
         f'开始执行任务，tier={tier} source_mode={config.source_mode} '
         f'page={page_index} offset={offset} shard={config.shard_index + 1}/{config.shard_total} '
@@ -872,7 +890,8 @@ def _process_task_page(run_id: str, tier: str, config: RunConfig, page_index: in
     reportable_results = [row for row in results if not _is_skip_result(row)]
     payload = {'updated': 0, 'push_enabled': False}
     if reportable_results:
-        payload = report_results(run_id=run_id, results=reportable_results, result_mode=config.result_mode)
+        payload = report_results(run_id=run_id, results=reportable_results, result_mode=config.result_mode,
+                                 replay_safe=config.report_replay_safe)
     info(
         f'页执行完成 run_id={run_id} tier={tier} source_mode={config.source_mode} '
         f'page={page_index} shard={config.shard_index + 1}/{config.shard_total} '
@@ -917,7 +936,7 @@ def _check_run_health(totals: Dict[str, int], reason_counts: Counter,
             for reason, count in reason_counts.most_common(20):
                 summary.write(f'- `{reason}`: {count}\n')
             if site_summaries:
-                summary.write('\n| Site | Total | OK | Failed | Cooldown (not fetched) | Expected skips |\n'
+                summary.write('\n| Site | Total | OK | Failed | Cooldown affected | Expected skips |\n'
                               '|---|---:|---:|---:|---:|---:|\n')
                 for host, counts in sorted(site_summaries.items()):
                     summary.write(f'| {host} | {counts["total"]} | {counts["ok"]} | '
@@ -930,6 +949,9 @@ def _check_run_health(totals: Dict[str, int], reason_counts: Counter,
                   f'cooldown={counts["cooldown"]}.')
     if failed:
         print(f'::warning::Crawler failed {failed}/{reported} fetches ({failure_rate:.1%}); inspect the crawl summary.')
+    data_errors = sum(count for reason, count in reason_counts.items() if reason.startswith('task_data_error:'))
+    if data_errors:
+        raise RuntimeError(f'task_data_errors:{data_errors}')
     if (reported and totals['ok'] == 0) or (failed >= 10 and failure_rate >= 0.2):
         raise RuntimeError(f'crawl_failure_rate:{failed}/{reported}')
 
@@ -938,6 +960,7 @@ def main() -> None:
     config = _load_run_config()
     run_id = datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')
     _guard_diagnostics.clear()
+    http_client.mss_access.reset()
 
     start = time.time()
     STRATEGY_RUNTIME.load()
@@ -961,6 +984,9 @@ def main() -> None:
     refresh_on_this_page = config.refresh_on_first_pull
     fetched_any_task = False
     cursor_mode = None
+    requested_shard = ((config.shard_total, config.shard_index)
+                       if config.source_mode == 'catalog' and 2 <= config.shard_total <= 64 else None)
+    server_sharded = False
 
     for tier in config.tiers:
         offset = 0
@@ -974,8 +1000,16 @@ def main() -> None:
                 refresh=refresh_on_this_page,
                 source_mode=config.source_mode,
                 after_url=after_url if cursor_mode is not False else None,
+                catalog_shard=requested_shard,
             )
             refresh_on_this_page = False
+            if 'catalog_shard_v1' in payload:
+                server_sharded = True
+            elif server_sharded:
+                raise RuntimeError('拉取任务响应无效：服务端丢失分片确认')
+            else:
+                # An older server supplied all targets. Keep client-side sharding for this run.
+                requested_shard = None
             if cursor_mode is None:
                 # Negotiate once per run. Switching mid-run could skip tasks.
                 cursor_mode = 'next_after_url' in payload
@@ -983,6 +1017,7 @@ def main() -> None:
                 if 'next_after_url' not in payload:
                     raise RuntimeError('拉取任务响应无效：服务端丢失任务游标')
                 after_url = payload['next_after_url']
+            config = replace(config, report_replay_safe=payload.get('report_replay_safe') is True)
             tasks = payload['tasks']
 
             if not tasks:
@@ -991,7 +1026,8 @@ def main() -> None:
                 break
 
             fetched_any_task = True
-            page_totals = _process_task_page(run_id, tier, config, page_index, offset, tasks)
+            page_totals = _process_task_page(run_id, tier, config, page_index, offset, tasks,
+                                             server_sharded=server_sharded)
             for key in totals:
                 totals[key] += page_totals[key]
             run_reason_counts.update(page_totals['reason_counts'])

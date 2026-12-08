@@ -2,12 +2,12 @@ import os
 import time
 from typing import Dict, List
 
-from requests.exceptions import ConnectTimeout
+from requests.exceptions import ConnectTimeout, ReadTimeout
 
 from runner.auth_client import signed_post
 
 
-def report_results(run_id: str, results: List[Dict], result_mode: str = 'subscription') -> Dict:
+def report_results(run_id: str, results: List[Dict], result_mode: str = 'subscription', *, replay_safe=False) -> Dict:
     base_url = os.environ['MONITOR_API_BASE_URL'].rstrip('/')
     url = f'{base_url}/internal/monitor/report-results'
     payload = {
@@ -15,15 +15,18 @@ def report_results(run_id: str, results: List[Dict], result_mode: str = 'subscri
         'results': results,
         'result_mode': result_mode,
     }
+    can_replay = replay_safe is True and bool(run_id and run_id.strip()) and bool(results)
     for attempt in range(3):
         try:
             # signed_post creates a new nonce and signature on every attempt.
             response = signed_post(url, payload, timeout=30)
-            break
-        except ConnectTimeout:
-            if attempt == 2:
+            if not can_replay or response.status_code not in (502, 503, 504) or attempt == 2:
+                break
+            response.close()
+        except (ConnectTimeout, ReadTimeout) as exc:
+            if attempt == 2 or (isinstance(exc, ReadTimeout) and not can_replay):
                 raise
-            time.sleep(attempt + 1)
+        time.sleep(attempt + 1)
     response.raise_for_status()
     try:
         acknowledgement = response.json()

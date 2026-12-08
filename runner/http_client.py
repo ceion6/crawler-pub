@@ -1,6 +1,9 @@
 import os
 from typing import Callable, Dict
 
+import requests
+
+from runner import mss_access
 from runner.host_gate import _normalize_host
 
 
@@ -34,6 +37,8 @@ DEFAULT_REQUEST_HEADERS = {
 
 
 def build_http_client(host: str, curl_session_factory: Callable, scraper_factory: Callable):
+    if mss_access.is_mss_authority(host):
+        return requests.Session()
     if host in TLS_IMPERSONATION_HOSTS:
         return curl_session_factory()
     return scraper_factory()
