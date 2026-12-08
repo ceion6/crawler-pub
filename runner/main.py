@@ -698,7 +698,8 @@ def _crawl_one_with_gate(
                 if verify_document:
                     result = STRATEGY_RUNTIME.evaluate(task, html, require_product_document=True)
                     if not result or not result.get('fetch_ok'):
-                        _guard_diagnostics.record(url, html)
+                        _guard_diagnostics.record(url, html, product_check=(
+                            result.get('product_check') if result else 'site_check_unavailable'))
                         return {'url': url, 'fetch_ok': False, 'in_stock': False, 'price': '',
                                 'reason': (result or {}).get('reason') or 'incomplete_product_page'}
                 else:

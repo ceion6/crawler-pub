@@ -72,6 +72,27 @@ def test_complete_delivered_product_can_contain_a_passive_site_script(host):
     assert result['price_observed_at'] == result['observed_at']
 
 
+@pytest.mark.parametrize('markup,expected', [
+    ('<p>Service information</p>', 'product_heading_missing'),
+    ('<h1>Example</h1>', 'product_schema_missing'),
+    ('<h1>Example</h1><main itemtype="https://schema.org/Product"></main>', 'site_check_incomplete'),
+])
+def test_incomplete_product_logs_which_evidence_is_missing(markup, expected):
+    url = 'https://www.gqtobaccos.com/products/private-path'
+    html = markup + _PAGE_SCRIPT + '<!--' + 'x' * 2000 + '-->'
+    diagnostics = main.GuardDiagnostics()
+    with patch('runner.main._guard_diagnostics', diagnostics), \
+            patch('runner.main._build_http_client', return_value=Mock()), \
+            patch('runner.main._request_once', return_value=html_response(html)), \
+            patch.object(main.STRATEGY_RUNTIME, '_get_strategy', return_value=ShopStrategy()):
+        result = main.crawl_one({'url': url})
+    assert result == {'url': url, 'fetch_ok': False, 'in_stock': False, 'price': '',
+                      'reason': 'incomplete_product_page'}
+    line, = diagnostics.drain_lines()
+    assert f'product_checks={expected}:1' in line
+    assert 'private-path' not in line and markup not in line
+
+
 @pytest.mark.parametrize('host,html,headers,reason', [
     ('www.cgarsltd.co.uk', _DELIVERED_PRODUCT + _PAGE_SCRIPT,
      {'CF-Mitigated': 'challenge'}, 'suspicious_page'),

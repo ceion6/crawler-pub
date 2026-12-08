@@ -71,20 +71,20 @@ def _is_product_schema(node) -> bool:
             or _is_product_schema(node.get('@graph')))
 
 
-def _has_product_document(soup: BeautifulSoup) -> bool:
+def _missing_product_evidence(soup: BeautifulSoup) -> str:
     heading = soup.find('h1')
     if heading is None or not heading.get_text(strip=True) or heading.find_parent(['template', 'noscript']):
-        return False
+        return 'product_heading_missing'
     if soup.select_one('[itemtype$="/Product"]') is not None:
-        return True
+        return ''
     for script in soup.select('script[type="application/ld+json"]'):
         try:
             data = json.loads(script.string or '')
         except (ValueError, RecursionError):
             continue
         if _is_product_schema(data):
-            return True
-    return False
+            return ''
+    return 'product_schema_missing'
 
 
 class StrategyRuntime:
@@ -180,10 +180,13 @@ class StrategyRuntime:
                     'reason': 'browser_strategy_unsupported'}
 
         soup = BeautifulSoup(html, 'lxml')
+        if require_product_document:
+            evidence = (_missing_product_evidence(soup) if _has_specific_completeness_check(strategy)
+                        else 'site_check_unavailable')
+            if evidence:
+                return {'fetch_ok': False, 'in_stock': False, 'price': '',
+                        'reason': 'incomplete_product_page', 'product_check': evidence}
         text_content = soup.get_text(' ', strip=True).lower()
-        if require_product_document and (not _has_specific_completeness_check(strategy)
-                                         or not _has_product_document(soup)):
-            return {'fetch_ok': False, 'in_stock': False, 'price': '', 'reason': 'incomplete_product_page'}
         page_complete = getattr(strategy, 'is_page_complete', None)
         if callable(page_complete):
             try:
@@ -193,6 +196,7 @@ class StrategyRuntime:
                         'in_stock': False,
                         'price': '',
                         'reason': 'incomplete_product_page',
+                        **({'product_check': 'site_check_incomplete'} if require_product_document else {}),
                     }
             except Exception as exc:
                 return {

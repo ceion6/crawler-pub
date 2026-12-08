@@ -25,6 +25,8 @@ _SCRIPT_TAG = re.compile(r'</?script\b[^>]*>', re.IGNORECASE)
 _TITLE = re.compile(r'<title[^>]*>([^<]*)</title>')
 _TITLE_CHALLENGE = re.compile(r'\b(?:captcha|just a moment|checking your browser)\b')
 _SAFE_HOST = re.compile(r'[a-z0-9.-]{1,100}')
+_PRODUCT_CHECKS = {'product_heading_missing', 'product_schema_missing',
+                   'site_check_unavailable', 'site_check_incomplete'}
 
 
 def _script_spans(html: str):
@@ -96,9 +98,10 @@ class GuardDiagnostics:
         with self._lock:
             self._counts.clear()
 
-    def record(self, url: str, html: str, *, header_challenge=False) -> None:
+    def record(self, url: str, html: str, *, header_challenge=False, product_check=None) -> None:
         category, location = ('cf_mitigated', 'header') if header_challenge else _category_and_location(html)
-        key = (_safe_host(url), category, location, _size_bucket(len(html)))
+        check = product_check if isinstance(product_check, str) and product_check in _PRODUCT_CHECKS else ''
+        key = (_safe_host(url), category, location, _size_bucket(len(html)), check)
         with self._lock:
             self._counts[key] += 1
 
@@ -107,24 +110,27 @@ class GuardDiagnostics:
             counts = self._counts.copy()
             self._counts.clear()
         by_host = {}
-        for (host, category, location, size), count in counts.items():
-            markers, sizes = by_host.setdefault(host, (Counter(), Counter()))
+        for (host, category, location, size, check), count in counts.items():
+            markers, sizes, checks = by_host.setdefault(host, (Counter(), Counter(), Counter()))
             markers[f'{category}@{location}'] += count
             sizes[size] += count
+            if check:
+                checks[check] += count
 
         ordered_hosts = sorted(by_host, key=lambda host: (-sum(by_host[host][0].values()), host))
         lines = []
         for host in ordered_hosts[:12]:
-            markers, sizes = by_host[host]
+            markers, sizes, checks = by_host[host]
             top_markers = sorted(markers.items(), key=lambda item: (-item[1], item[0]))[:8]
             other_markers = sum(markers.values()) - sum(count for _, count in top_markers)
             marker_text = ','.join(f'{marker}:{count}' for marker, count in top_markers)
             if other_markers:
                 marker_text += f',other:{other_markers}'
             size_text = ','.join(f'{size}:{sizes[size]}' for size in sorted(sizes))
-            lines.append(
-                f'host={host} count={sum(markers.values())} markers={marker_text} sizes={size_text}'
-            )
+            line = f'host={host} count={sum(markers.values())} markers={marker_text} sizes={size_text}'
+            if checks:
+                line += ' product_checks=' + ','.join(f'{key}:{checks[key]}' for key in sorted(checks))
+            lines.append(line)
         if len(ordered_hosts) > 12:
             overflow = ordered_hosts[12:]
             count = sum(sum(by_host[host][0].values()) for host in overflow)
