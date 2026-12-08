@@ -42,6 +42,8 @@ from runner.task_client import pull_task_page
 
 
 PRICE_PATTERN = re.compile(r'([$€£]\s?\d+(?:[.,]\d{2})?)')
+# A signed amount can carry a prefix or suffix denomination and localized separators.
+NEGATIVE_PRICE = re.compile(r'^\s*(?:[A-Z]{1,3}\s*)?[$€£¥￥]?\s*[-−]', re.IGNORECASE)
 STRATEGY_RUNTIME = StrategyRuntime()
 _guard_diagnostics = GuardDiagnostics()
 VALID_TIERS = ('low', 'high')
@@ -518,6 +520,13 @@ def _with_price_observation(result: Dict) -> Dict:
     normalized = dict(result)
     normalized.pop('price_observed_at', None)
     price = normalized.get('price')
+    if isinstance(price, str):
+        # Check the amount without rewriting a provider's denomination or decimal convention.
+        amount = re.sub(r'/\s*\d+(?:[.,]\d+)?\s*(?:g|kg|oz|lb|ml)\s*$', '', price, flags=re.I)
+        if not any(c.isdecimal() and int(c) > 0 for c in amount) or NEGATIVE_PRICE.match(amount):
+            price = normalized['price'] = ''
+    elif isinstance(price, (int, float)) and (isinstance(price, bool) or not 0 < price < float('inf')):
+        price = normalized['price'] = ''
     observed_at = normalized.get('observed_at')
     if (normalized.get('fetch_ok') is True and isinstance(price, str) and price.strip()
             and isinstance(observed_at, str) and observed_at.strip()):

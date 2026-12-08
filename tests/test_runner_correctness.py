@@ -395,3 +395,33 @@ def test_retry_warning_keeps_target_path_and_query_private(first_response):
     warning = warn.call_args.args[0]
     assert 'example.test' in warning
     assert 'private-product' not in warning and 'private-value' not in warning
+
+
+@pytest.mark.parametrize('price', [
+    '$0.00', '0.00€', '0,00 €', '0,00 € / 50 g', 'HK$ 0', '0 CHF', '€0.000,00', '0', 0,
+    '¥０．００', 'ask for price', '$NaN', '£-0.25', '-$2.00', -0.5, float('inf'),
+])
+def test_invalid_price_stays_empty_in_stock_receipt(price):
+    observed_at = '2026-12-08T05:00:00Z'
+    task = {'url': 'https://fixture.invalid/products/sample', 'price': '$42.00'}
+    config = main.RunConfig(['low'], 'subscription', 'subscription', 1, 1, False, 1, 0)
+    result = dict(task, fetch_ok=True, in_stock=True, price=price, observed_at=observed_at,
+                  price_observed_at='2026-12-01T01:00:00Z')
+    response = Mock(status_code=200)
+    response.json.return_value = {'status': 'ok', 'updated': 1}
+    with patch('runner.main._crawl_one_with_gate', return_value=result), \
+            patch.dict('os.environ', {'MONITOR_API_BASE_URL': 'https://first-party.invalid'}), \
+            patch('runner.report_client.signed_post', return_value=response) as post:
+        main._process_task_page('fixture', 'low', config, 0, 0, [task])
+    receipt, = post.call_args.args[1]['results']
+    assert receipt['fetch_ok'] and receipt['in_stock'] and receipt['observed_at'] == observed_at
+    assert receipt['price'] == '' and 'price_observed_at' not in receipt
+
+
+@pytest.mark.parametrize('price', [
+    'HK$ 0.05', '0,01 €', '$.25', '¥1', 'USD 1,234.56', '€1.234,56',
+    'CHF 1’234.50', 'NZD 0.003', '19,50 € / 50 g', '£9.50–£14.00', 'List-price CHF 9.50',
+])
+def test_positive_quotes_keep_provider_format_and_timestamp(price):
+    result = main._with_price_observation({'price': price, 'fetch_ok': True, 'observed_at': 'now'})
+    assert result['price'] == price and result['price_observed_at'] == 'now'
