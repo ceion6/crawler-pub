@@ -1,6 +1,7 @@
 from unittest.mock import Mock, patch
 
 import pytest
+from bs4 import BeautifulSoup
 
 from runner import main
 
@@ -151,3 +152,41 @@ def test_schema_ampersand_preserves_full_pack_identity(schema_pack, confirmed):
     assert result['fetch_ok'] is confirmed
     if not confirmed:
         assert result['reason'] == 'mss_product_identity_unconfirmed'
+
+
+@pytest.mark.parametrize('snippet', [
+    '<style>.captcha:hover{}</style><template><p>complete the captcha</p></template>',
+    '<noscript>captcha required</noscript><script>captcha required</script><b>available</b>',
+    '<div hidden>Please <span>complete</span> <em>the</em> captcha</div>',
+    '<!--captcha required--><p>complete <i></i> the <span>captcha</span></p>',
+    '<p>checking&#32;your browser</p><script>captcha</script>',
+    '<div><template>captcha required<template>more</template></template> visible</div>',
+])
+def test_shared_tree_keeps_visible_guard_decisions_and_original_document(snippet):
+    page = snippet + ' ' * 2100
+    soup = BeautifulSoup(page, 'lxml')
+    original = str(soup)
+    assert main._html_guard_reason(page, mss_document=lambda: soup) == main._html_guard_reason(page)
+    assert str(soup) == original
+
+
+@pytest.mark.parametrize('element,flagged', [
+    ('<template><form id="challenge-form"></form></template>', True),
+    ('<div hidden><i class="a cf-turnstile b"></i></div>', True),
+    ('<div class="g-rec&#97;ptcha"></div>', True),
+    ('<input name="cf-turnstile-response">', True),
+    ('<div id="challenge-form" class="cf-turnstile-other"></div>', False),
+    ('<input data-name="cf-turnstile-response" name="CF-TURNSTILE-RESPONSE">', False),
+])
+def test_challenge_controls_checked_even_in_hidden_subtrees(element, flagged):
+    result = fetch(CARD + element)
+    assert (result['reason'] == 'suspicious_page') == flagged
+    assert result['fetch_ok'] != flagged
+
+
+def test_large_store_page_reuses_one_parse_for_visible_guard_and_product():
+    with patch.object(main, 'BeautifulSoup', wraps=BeautifulSoup) as build, \
+            patch.object(main.mysmokingshop, 'BeautifulSoup', side_effect=AssertionError('duplicate parse')):
+        result = fetch(CARD + '<style>.g-recaptcha{color:black}</style>')
+    assert result['fetch_ok'] and result['price'] == '£24.79'
+    assert build.call_count == 1

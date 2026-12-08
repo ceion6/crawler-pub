@@ -5,7 +5,7 @@ import re
 from decimal import Decimal
 from urllib.parse import urljoin, urlsplit
 
-from bs4 import BeautifulSoup
+from bs4 import BeautifulSoup, CData, NavigableString, Tag
 
 from runner.mss_access import is_canonical_product_url
 from runner.guard_diagnostics import PLATFORM_REFERENCE, has_script_only_platform_reference
@@ -156,18 +156,47 @@ def _detail_result(soup, products, base, target):
     return {'fetch_ok': True, 'in_stock': stock, 'price': '£' + price[1].replace(',', '')}
 
 
-def evaluate(url, document_url, html, passive):
+def guard_text(soup):
+    """Match soup.get_text after removing script/style/noscript/template, retaining the original tree."""
+    parts = []
+    pending = list(reversed(soup.contents))
+    while pending:
+        node = pending.pop()
+        if isinstance(node, Tag):
+            if node.name not in ('script', 'style', 'noscript', 'template'):
+                pending.extend(reversed(node.contents))
+        elif type(node) in (NavigableString, CData):
+            text = node.strip()
+            if text:
+                parts.append(text)
+    return ' '.join(parts)
+
+
+def _has_challenge_control(soup):
+    for node in soup.find_all(True):
+        classes = node.get('class', ())
+        if ((node.name == 'form' and node.get('id') == 'challenge-form')
+                or 'cf-turnstile' in classes or 'g-recaptcha' in classes
+                or node.get('name') == 'cf-turnstile-response'):
+            return True
+    return False
+
+
+def evaluate(url, document_url, html, passive, soup=None):
     failure = {'fetch_ok': False, 'in_stock': False, 'price': ''}
     target = _identity(document_url)
     if not target or not is_canonical_product_url(url, document_url):
         return {**failure, 'reason': 'mss_product_identity_unconfirmed'}
 
-    soup = BeautifulSoup(html, 'lxml')
+    if soup is None:
+        soup = BeautifulSoup(html, 'lxml')
     base_tag = soup.find('base', href=True)
     base = urljoin(document_url, base_tag['href']) if base_tag else document_url
-    if soup.select_one('form#challenge-form, .cf-turnstile, .g-recaptcha, [name=cf-turnstile-response]'):
+    if _has_challenge_control(soup):
         return {**failure, 'reason': 'suspicious_page'}
-    for element in reversed(soup.find_all(['template', 'noscript', 'style'])):
+    for template in soup.find_all('template'):
+        template.extract()
+    for element in reversed(soup.find_all(['noscript', 'style'])):
         element.decompose()
     for element in reversed(soup.select('[hidden], [aria-hidden="true" i], '
                                         '.d-none, .hidden, .visually-hidden, .sr-only')):

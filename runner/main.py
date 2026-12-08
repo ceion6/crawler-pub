@@ -10,6 +10,7 @@ from collections import Counter, deque
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
+from functools import cache
 from typing import Dict, List, Optional, Tuple
 from urllib.parse import parse_qs, urlparse
 
@@ -406,7 +407,7 @@ def _crawl_pipemoment_via_product_json(
     )
 
 
-def _html_guard_reason(html: str, *, script_only_platform_reference=False) -> str:
+def _html_guard_reason(html: str, *, script_only_platform_reference=False, mss_document=None) -> str:
     lowered = html.casefold()
     if any(marker in lowered for marker, _ in RAW_CHALLENGE_MARKERS
            if not script_only_platform_reference or marker != PLATFORM_REFERENCE):
@@ -418,10 +419,13 @@ def _html_guard_reason(html: str, *, script_only_platform_reference=False) -> st
 
     soup = None
     if 'captcha' in lowered or 'checking your browser' in lowered:
-        soup = BeautifulSoup(html, 'lxml')
-        for element in soup.select('script, style, noscript, template'):
-            element.decompose()
-        visible_text = soup.get_text(' ', strip=True).casefold()
+        if mss_document is not None:
+            visible_text = mysmokingshop.guard_text(mss_document()).casefold()
+        else:
+            soup = BeautifulSoup(html, 'lxml')
+            for element in soup.select('script, style, noscript, template'):
+                element.decompose()
+            visible_text = soup.get_text(' ', strip=True).casefold()
         if re.search(
             r'\b(?:checking your browser|(?:please\s+)?(?:complete|solve|enter|verify)\s+'
             r'(?:the\s+|a\s+)?captcha|captcha\s+(?:required|verification))\b',
@@ -643,8 +647,9 @@ def _crawl_one_with_gate(
                                    and has_script_only_platform_reference(html))
                 is_mss = host.removeprefix('www.') == 'mysmokingshop.co.uk'
                 passive_mss = is_mss and not mitigation and mysmokingshop.has_passive_site_script(html)
+                mss_document = cache(lambda: BeautifulSoup(html, 'lxml')) if is_mss and len(html) >= 2000 else None
                 guard_reason = ('suspicious_page' if challenged else _html_guard_reason(
-                    html, script_only_platform_reference=verify_document or passive_mss))
+                    html, script_only_platform_reference=verify_document or passive_mss, mss_document=mss_document))
                 if guard_reason:
                     if guard_reason == 'suspicious_page':
                         _guard_diagnostics.record(url, html, header_challenge=challenged)
@@ -652,7 +657,8 @@ def _crawl_one_with_gate(
                             'price': '', 'reason': guard_reason}
                 observed_at = _utc_observation_time()
                 if is_mss:
-                    result = mysmokingshop.evaluate(url, response.url, html, passive_mss)
+                    result = mysmokingshop.evaluate(url, response.url, html, passive_mss,
+                                                    soup=mss_document() if mss_document else None)
                 elif verify_document:
                     result = STRATEGY_RUNTIME.evaluate(task, html, require_product_document=True)
                     if not result or not result.get('fetch_ok'):
