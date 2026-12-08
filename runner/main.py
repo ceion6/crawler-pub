@@ -999,6 +999,96 @@ def _check_run_health(totals: Dict[str, int], reason_counts: Counter,
         raise RuntimeError(f'crawl_failure_rate:{failed}/{reported}')
 
 
+def _mixed_catalog_batches(tier, config, first_page, pending):
+    size = config.page_size
+    if len(pending) > size:
+        pending.sort(key=lambda task: (hashlib.sha256(task['url'].encode()).digest(), task['url']))
+        last_page = first_page + (len(pending) - 1) // size
+        info(f'目录分页重排 tier={tier} source_pages={first_page}-{last_page} '
+             f'execution_batches={first_page}-{last_page} tasks={len(pending)}')
+    for start in range(0, len(pending), size):
+        yield tier, config, first_page + start // size, first_page * size + start, pending[start:start + size], True
+    pending.clear()
+
+
+def _task_batches(config):
+    refresh_on_this_page = config.refresh_on_first_pull
+    cursor_mode = None
+    requested_shard = ((config.shard_total, config.shard_index)
+                       if config.source_mode == 'catalog' and 2 <= config.shard_total <= 64 else None)
+    server_sharded = False
+
+    window_pages = min(20, 2000 // config.page_size)
+    for tier in config.tiers:
+        pending = []
+        first_pending = 0
+        offset = 0
+        page_index = 0
+        after_url = ''
+        while True:
+            try:
+                payload = pull_task_page(
+                    tier=tier,
+                    limit=config.page_size,
+                    offset=offset if cursor_mode is False else 0,
+                    refresh=refresh_on_this_page,
+                    source_mode=config.source_mode,
+                    after_url=after_url if cursor_mode is not False else None,
+                    catalog_shard=requested_shard,
+                )
+                refresh_on_this_page = False
+                if 'catalog_shard_v1' in payload:
+                    server_sharded = True
+                elif server_sharded:
+                    raise RuntimeError('拉取任务响应无效：服务端丢失分片确认')
+                else:
+                    # An older server supplied all targets. Keep client-side sharding for this run.
+                    requested_shard = None
+                if cursor_mode is None:
+                    # Negotiate once per run. Switching mid-run could skip tasks.
+                    cursor_mode = 'next_after_url' in payload
+                if cursor_mode:
+                    if 'next_after_url' not in payload:
+                        raise RuntimeError('拉取任务响应无效：服务端丢失任务游标')
+                    after_url = payload['next_after_url']
+                config = replace(config, report_replay_safe=payload.get('report_replay_safe') is True)
+                tasks = payload['tasks']
+
+                if server_sharded and any(not _task_belongs_to_shard(task, config.shard_total, config.shard_index)
+                                          for task in tasks):
+                    raise RuntimeError('拉取任务响应无效：分片包含错误的任务')
+            except Exception as exc:
+                if isinstance(exc, requests.HTTPError) and exc.response is not None and exc.response.status_code in (401, 403):
+                    raise  # The control plane withdrew access, including outstanding work.
+                # Complete verified work once. A failed pull no longer confirms replay support.
+                yield from _mixed_catalog_batches(tier, replace(config, report_replay_safe=False),
+                                                  first_pending, pending)
+                raise
+
+            last_page = after_url is None if cursor_mode else len(tasks) < config.page_size
+            can_mix = (page_index > 0 and window_pages >= 2 and config.max_workers > 1
+                       and config.source_mode == config.result_mode == 'catalog'
+                       and cursor_mode and server_sharded and config.report_replay_safe)
+            if not can_mix:
+                # Flush previously confirmed metadata separately if replay support disappears.
+                # Its upload also uses the latest server acknowledgement for retry safety.
+                yield from _mixed_catalog_batches(tier, config, first_pending, pending)
+                if tasks:
+                    yield tier, config, page_index, offset, tasks, server_sharded
+            elif tasks:
+                if not pending:
+                    first_pending = page_index
+                pending.extend(tasks)
+            if pending and (last_page or len(pending) >= window_pages * config.page_size):
+                yield from _mixed_catalog_batches(tier, config, first_pending, pending)
+            if not tasks and page_index == 0:
+                warn(f'任务为空，tier={tier} source_mode={config.source_mode}')
+            if not tasks or last_page:
+                break
+            offset += len(tasks)
+            page_index += 1
+
+
 def main() -> None:
     config = _load_run_config()
     run_id = datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')
@@ -1024,65 +1114,18 @@ def main() -> None:
     run_reason_counts: Counter = Counter()
     run_host_counts: Counter = Counter()
     run_site_summaries: Dict[str, Counter] = {}
-    refresh_on_this_page = config.refresh_on_first_pull
     fetched_any_task = False
-    cursor_mode = None
-    requested_shard = ((config.shard_total, config.shard_index)
-                       if config.source_mode == 'catalog' and 2 <= config.shard_total <= 64 else None)
-    server_sharded = False
-
-    for tier in config.tiers:
-        offset = 0
-        page_index = 0
-        after_url = ''
-        while True:
-            payload = pull_task_page(
-                tier=tier,
-                limit=config.page_size,
-                offset=offset if cursor_mode is False else 0,
-                refresh=refresh_on_this_page,
-                source_mode=config.source_mode,
-                after_url=after_url if cursor_mode is not False else None,
-                catalog_shard=requested_shard,
-            )
-            refresh_on_this_page = False
-            if 'catalog_shard_v1' in payload:
-                server_sharded = True
-            elif server_sharded:
-                raise RuntimeError('拉取任务响应无效：服务端丢失分片确认')
-            else:
-                # An older server supplied all targets. Keep client-side sharding for this run.
-                requested_shard = None
-            if cursor_mode is None:
-                # Negotiate once per run. Switching mid-run could skip tasks.
-                cursor_mode = 'next_after_url' in payload
-            if cursor_mode:
-                if 'next_after_url' not in payload:
-                    raise RuntimeError('拉取任务响应无效：服务端丢失任务游标')
-                after_url = payload['next_after_url']
-            config = replace(config, report_replay_safe=payload.get('report_replay_safe') is True)
-            tasks = payload['tasks']
-
-            if not tasks:
-                if page_index == 0:
-                    warn(f'任务为空，tier={tier} source_mode={config.source_mode}')
-                break
-
-            fetched_any_task = True
-            page_totals = _process_task_page(run_id, tier, config, page_index, offset, tasks,
-                                             server_sharded=server_sharded)
-            for key in totals:
-                totals[key] += page_totals[key]
-            run_reason_counts.update(page_totals['reason_counts'])
-            run_host_counts.update(page_totals['host_counts'])
-            for host, counts in page_totals['site_summaries'].items():
-                run_site_summaries.setdefault(host, Counter()).update(counts)
-
-            batch_size = len(tasks)
-            offset += batch_size
-            page_index += 1
-            if (cursor_mode and after_url is None) or (not cursor_mode and batch_size < config.page_size):
-                break
+    for tier, batch_config, batch_index, offset, tasks, server_sharded in _task_batches(config):
+        fetched_any_task = True
+        page_totals = _process_task_page(run_id, tier, batch_config, batch_index, offset, tasks,
+                                         server_sharded=server_sharded)
+        del tasks  # Release the previous batch before the next metadata window is filled.
+        for key in totals:
+            totals[key] += page_totals[key]
+        run_reason_counts.update(page_totals['reason_counts'])
+        run_host_counts.update(page_totals['host_counts'])
+        for host, counts in page_totals['site_summaries'].items():
+            run_site_summaries.setdefault(host, Counter()).update(counts)
 
     empty_run_message = ''
     if not fetched_any_task:
