@@ -7,7 +7,9 @@ from urllib.parse import urljoin, urlsplit
 
 from bs4 import BeautifulSoup, CData, NavigableString, Tag
 
-from runner.mss_access import is_canonical_product_url
+from runner.mss_access import is_canonical_product_url, product_pack_suffix
+from runner.mss_access import rattrays_series_variant
+from runner.providers import mss_rattrays
 from runner.guard_diagnostics import PLATFORM_REFERENCE, has_script_only_platform_reference
 
 
@@ -106,7 +108,7 @@ def _document_products(details):
     return products
 
 
-def _detail_result(soup, products, base, target):
+def _detail_result(soup, products, base, target, renamed_from=''):
     failure = {'fetch_ok': False, 'in_stock': False, 'price': '',
                'reason': 'mss_product_identity_unconfirmed'}
     canonicals = soup.select('head link[rel~=canonical][href]')
@@ -117,10 +119,21 @@ def _detail_result(soup, products, base, target):
             or _identity(urljoin(base, canonicals[0]['href'])) != target):
         return failure
 
-    title = ' '.join(titles[0].stripped_strings).casefold().split()
+    displayed_title = ' '.join(titles[0].stripped_strings)
+    title = displayed_title.casefold().split()
     weights = _pack_weights(target[1].rsplit('/', 1)[-1])
     if not weights or weights != _pack_weights(' '.join(title)) or details[0].select_one('[name^="option["]'):
         return failure
+    if renamed_from and product_pack_suffix(target[1]) != product_pack_suffix(' '.join(title)):
+        return failure
+    if renamed_from.startswith('germains-'):
+        # All title tokens, including brand, conjunction and pack, must reproduce
+        # the source slug. Keep punctuation other than ampersand/hyphen significant.
+        if not displayed_title.isascii():
+            return failure
+        tokens = re.split(r'[\s-]+', displayed_title.replace('&', ' and ').strip().lower(), flags=re.ASCII)
+        if tokens != renamed_from.split('-'):
+            return failure
     offers = []
     for product in products:
         offer = product.get('offers')
@@ -185,7 +198,8 @@ def _has_challenge_control(soup):
 def evaluate(url, document_url, html, passive, soup=None):
     failure = {'fetch_ok': False, 'in_stock': False, 'price': ''}
     target = _identity(document_url)
-    if not target or not is_canonical_product_url(url, document_url):
+    variant = rattrays_series_variant(url, document_url)
+    if not target or not (variant or is_canonical_product_url(url, document_url)):
         return {**failure, 'reason': 'mss_product_identity_unconfirmed'}
 
     if soup is None:
@@ -205,13 +219,19 @@ def evaluate(url, document_url, html, passive, soup=None):
         if _HIDDEN_STYLE.search(element['style']):
             element.decompose()
     confirmed = 'mss_verified_product_with_site_script' if passive else 'mss_verified_product'
+    if variant:
+        return mss_rattrays.series_result(soup, base, document_url, variant, _card_price)
+    old_slug = urlsplit(url).path.rstrip('/').rsplit('/', 1)[-1]
+    renamed_from = old_slug if old_slug.lower() != target[1].rsplit('/', 1)[-1].lower() else ''
     detail_page = soup.find(id='product-product')
     if detail_page:
-        result = _detail_result(soup, _document_products(detail_page), base, target)
+        result = _detail_result(soup, _document_products(detail_page), base, target, renamed_from)
         if result['fetch_ok']:
             result['reason'] = confirmed
         return result
 
+    if renamed_from:
+        return {**failure, 'reason': 'mss_product_identity_unconfirmed'}
     matches = [card for card in soup.select('.product-layout') if not card.select_one('.product-layout')
                and _is_target(card, base, target)]
     if len(matches) != 1:

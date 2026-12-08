@@ -190,3 +190,37 @@ def test_large_store_page_reuses_one_parse_for_visible_guard_and_product():
         result = fetch(CARD + '<style>.g-recaptcha{color:black}</style>')
     assert result['fetch_ok'] and result['price'] == '£24.79'
     assert build.call_count == 1
+
+
+@pytest.mark.parametrize('displayed, expected', [('5 x 50g Tins', True), ('50g Tin', False),
+                                                 ('5 x 50g Pouches', False)])
+def test_renamed_brand_requires_the_matching_main_offer_and_pack(displayed, expected):
+    source = LEGACY_URL.replace('example-mixture-50g-tin', 'cornell-and-diehl-blend-5-x-50g-tins')
+    final = DETAIL_URL.replace('example-mixture-50g-tin', 'cornell-diehl-blend-5-x-50g-tins')
+    markup = DETAIL.replace(DETAIL_URL, final).replace('Example Mixture 50g Tin', 'Cornell &amp; Diehl Blend ' + displayed)
+    result = fetch(markup, source_url=source, final_url=final)
+    assert result['fetch_ok'] is expected
+    if not expected:
+        assert result['reason'] == 'mss_product_identity_unconfirmed'
+    card = CARD.replace('/catalog/test-item?size=50', final)
+    assert not fetch(card, source_url=source, final_url=final)['fetch_ok']
+
+
+@pytest.mark.parametrize('displayed, expected', [
+    ('Germains Example &amp; Fixture 2 x 60g Tins', True),
+    ('Germains Example and Fixture 2 x 60g Tins', True),
+    ('Germains Example Fixture 2 x 60g Tins', False),
+    ('Germains Fixture &amp; Example 2 x 60g Tins', False),
+    ('Germains Example &amp; Fixture 60g Tin', False),
+    ('Germains Example &amp; Fixture 2 x 60g Bags', False),
+    ('Germains E×ample &amp; Fixture 2 x 60g Tins', False),
+])
+def test_germains_main_title_must_reproduce_each_original_slug_token(displayed, expected):
+    slug = 'germains-example-and-fixture-2-x-60g-tins'
+    source = LEGACY_URL.replace('example-mixture-50g-tin', slug)
+    final = DETAIL_URL.replace('example-mixture-50g-tin', slug.replace('-and-', '-'))
+    markup = DETAIL.replace(DETAIL_URL, final).replace('Example Mixture 50g Tin', displayed)
+    result = fetch(markup, source_url=source, final_url=final)
+    assert result['fetch_ok'] is expected
+    if not expected:
+        assert result['reason'] == 'mss_product_identity_unconfirmed'

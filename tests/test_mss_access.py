@@ -210,3 +210,48 @@ def test_ascii_case_rule_applies_only_to_the_exact_migration():
     assert not mss_access.is_canonical_product_url(category + '/K-blend-50g', canonical)
     assert not mss_access.is_canonical_product_url(category.upper() + '/K-blend-50g', canonical)
     assert not mss_access.is_canonical_product_url(origin + '/K-blend-50g', canonical)
+
+
+@pytest.mark.parametrize('brand, new_brand', [
+    ('cornell-and-diehl', 'cornell-diehl'), ('fribourg-and-treyer', 'fribourg-treyer'),
+])
+def test_observed_brand_spelling_requires_a_permanent_same_variant_redirect(brand, new_brand):
+    origin = 'https://mysmokingshop.co.uk'
+    old = origin + '/buy-pipe-tobacco-mysmokingshop/' + brand + '-blend-5-x-50g-tins?variant=7'
+    new = origin + '/' + new_brand + '-blend-5-x-50g-tins?variant=7'
+    assert mss_access._canonical_redirect(old, reply(301, Location=new)) == new
+    for target in (new.replace('5-x-', ''), new.replace('tins', 'pouches'),
+                   new.replace('blend', 'blends'), new.replace('variant=7', 'variant=8')):
+        with pytest.raises(mss_access.SourcePolicyError, match='mss_redirect_product_changed'):
+            mss_access._canonical_redirect(old, reply(301, Location=target))
+    with pytest.raises(mss_access.SourcePolicyError, match='mss_redirect_product_changed'):
+        mss_access._canonical_redirect(old, reply(302, Location=new))
+    for before, after in [('another-and-brand-50g', 'another-brand-50g'),
+                          ('germains-name-and-flake-50g', 'germains-name-flake-50g'),
+                          ('rattrays-flake-250g-box', 'rattrays-flake'),
+                          (brand+'-blend', new_brand+'-blend')]:
+        assert not mss_access.is_canonical_product_url(origin+'/buy-pipe-tobacco-mysmokingshop/'+before,
+                                                      origin+'/'+after)
+
+
+def test_one_germains_conjunction_can_move_with_the_identical_full_pack():
+    root = 'https://mysmokingshop.co.uk'
+    slug = 'germains-example-and-fixture-2-x-60g-tins'
+    source = root + '/buy-pipe-tobacco-mysmokingshop/' + slug
+    final = root + '/' + slug.replace('-and-', '-')
+    assert mss_access._canonical_redirect(source, reply(301, Location=final)) == final
+    with pytest.raises(mss_access.SourcePolicyError, match='mss_redirect_product_changed'):
+        mss_access._canonical_redirect(source, reply(302, Location=final))
+    for old, new in [
+        (source, final.replace('2-x-', '')),
+        (source, final.replace('tins', 'bag')),
+        (source, final.replace('60g', '50g')),
+        (source, final.replace('example-fixture', 'fixture-example')),
+        (source.replace('germains', 'another'), final.replace('germains', 'another')),
+        (source + '?pack=2', final + '?pack=2'),
+        (source.replace('example-and', 'example-and-one-and'), final.replace('example', 'example-one')),
+        (source.replace('-tins', ''), final.replace('-tins', '')),
+        (source, final.replace('mysmokingshop.co.uk', 'www.mysmokingshop.co.uk')),
+        (final, source),
+    ]:
+        assert not mss_access.is_canonical_product_url(old, new)

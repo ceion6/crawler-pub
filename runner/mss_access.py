@@ -169,7 +169,20 @@ def _get_permitted_product(session, url, gate):
     return policy.check(session, origin, url, gate)
 
 
-def is_canonical_product_url(source, target):
+_OBSERVED_BRAND_PREFIXES = (
+    ('cornell-and-diehl-', 'cornell-diehl-'),
+    ('fribourg-and-treyer-', 'fribourg-treyer-'),
+)
+
+
+def product_pack_suffix(text):
+    """Return the stated count, grams and container of an observed pack format."""
+    pack = re.search(r'(?<![a-z0-9])(?:(\d+)[ -]+x[ -]+)?(\d+(?:\.\d+)?)\s*g'
+                     r'(?:[ -]+(tins?|bag))?$', text.casefold())
+    return pack.groups() if pack else None
+
+
+def is_canonical_product_url(source, target, *, allow_brand_rename=True):
     """Keep the exact variant, allowing the shop's observed legacy category removal."""
     if not _source_origin(source) or not _source_origin(target):
         return False
@@ -182,9 +195,40 @@ def is_canonical_product_url(source, target):
     # The legacy category moved to root-level URLs; the merchant may also
     # canonicalize ASCII letter case while preserving the complete pack slug.
     category, _, slug = old_path.rpartition('/')
-    return (category == '/buy-pipe-tobacco-mysmokingshop' and slug.isascii() and
-            re.fullmatch(r'/[A-Za-z0-9][A-Za-z0-9._~-]*', new_path) is not None and
-            slug.lower() == new_path[1:].lower())
+    if (category != '/buy-pipe-tobacco-mysmokingshop' or not slug.isascii() or
+            not re.fullmatch(r'/[A-Za-z0-9][A-Za-z0-9._~-]*', new_path)):
+        return False
+    old_slug, new_slug = slug.lower(), new_path[1:].lower()
+    if old_slug == new_slug:
+        return True
+    pack = product_pack_suffix(old_slug)
+    if not allow_brand_rename or not pack:
+        return False
+    # Some Germains product permalinks omit a conjunction in the visible title.
+    # The full original title and package must also be proved by the main offer.
+    if (not before.query and before.hostname == after.hostname == 'mysmokingshop.co.uk'
+            and pack[2] and slug.startswith('germains-') and slug.split('-').count('and') == 1
+            and re.fullmatch(r'germains-(?:[a-z0-9]+-)+and-[a-z][a-z0-9]*(?:-[a-z0-9.]+)+', slug)
+            and new_path[1:] == slug.replace('-and-', '-', 1)):
+        return True
+    return any(old_slug.startswith(old) and new_slug == new + old_slug[len(old):]
+               for old, new in _OBSERVED_BRAND_PREFIXES)
+
+
+def rattrays_series_variant(source, target):
+    """Recognize the shop's legacy single-pack URL redirected to its own brand's series."""
+    origin = _source_origin(source)
+    if not origin or _source_origin(target) != origin:
+        return None
+    before, after = urlsplit(source), urlsplit(target)
+    if before.query or after.query or before.fragment or after.fragment:
+        return None
+    old = re.fullmatch(r'/buy-pipe-tobacco-mysmokingshop/'
+                       r'(rattrays-[a-z0-9]+(?:-[a-z0-9]+)*?-pipe-tobacco)-([1-9][0-9]*g(?:-box)?)/?',
+                       before.path)
+    if not old or after.path.removesuffix('/') != '/buy-pipe-tobacco/rattrays-pipe-tobacco/' + old[1]:
+        return None
+    return old[1], old[2]
 
 
 def _canonical_redirect(url, response):
@@ -212,7 +256,9 @@ def _canonical_redirect(url, response):
         raise SourcePolicyError('mss_redirect_verification')
     if path in ('access-denied', 'forbidden'):
         raise SourcePolicyError('mss_redirect_denied')
-    if not is_canonical_product_url(url, target):
+    if response.status_code == 301 and rattrays_series_variant(url, target):
+        return target
+    if not is_canonical_product_url(url, target, allow_brand_rename=response.status_code == 301):
         raise SourcePolicyError('mss_redirect_product_changed')
     return target
 
