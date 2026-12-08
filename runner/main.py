@@ -35,7 +35,7 @@ from runner.http_client import (
     DEFAULT_REQUEST_HEADERS, HOST_IMPERSONATION_FALLBACKS, TLS_IMPERSONATION_HOSTS,
 )
 from runner.observations import JsonObservation
-from runner.providers import mysmokingshop, pipemoment, shopify
+from runner.providers import mss_rattrays, mysmokingshop, pipemoment, shopify
 from runner.safe_logger import error, info, warn
 from runner.strategy_runtime import StrategyRuntime, generic_stock_result
 from runner.task_client import pull_task_page
@@ -450,6 +450,46 @@ def _html_guard_reason(html: str, *, script_only_platform_reference=False, mss_d
     return '' if has_stock and (has_price or has_title) else 'page_too_short'
 
 
+def _mss_response(url, response, *, series_card=None):
+    html = response.text
+    headers = response.headers or {}
+    mitigation = headers.get('cf-mitigated') or headers.get('CF-Mitigated')
+    challenged = str(mitigation or '').casefold() == 'challenge'
+    passive = not mitigation and mysmokingshop.has_passive_site_script(html)
+    document = cache(lambda: BeautifulSoup(html, 'lxml')) if len(html) >= 2000 else None
+    reason = 'suspicious_page' if challenged else _html_guard_reason(
+        html, script_only_platform_reference=passive, mss_document=document)
+    if reason:
+        if reason == 'suspicious_page':
+            _guard_diagnostics.record(url, html, header_challenge=challenged)
+        return {'fetch_ok': False, 'in_stock': False, 'price': '', 'reason': reason}
+    return mysmokingshop.evaluate(url, response.url, html, passive, soup=document() if document else None,
+                                  series_card=series_card)
+
+
+def _mss_observation(url, response, session, gate):
+    observed_at = _utc_observation_time()
+    result = _mss_response(url, response)
+    if isinstance(result, mss_rattrays.SeriesDetail):
+        card = result
+        # One ordinary GET of the linked card, without redirects or retrying the
+        # parent series. Both pages share the session, robots policy and host gate.
+        failure = {'url': url, 'fetch_ok': False, 'in_stock': False, 'price': ''}
+        try:
+            with http_client.mss_access._get_permitted_product(session, card.url, gate) as detail:
+                if detail.status_code != 200:
+                    return {**failure, 'reason': f'mss_detail_http_{detail.status_code}'}
+                if detail.headers.get('Retry-After'):
+                    return {**failure, 'reason': 'mss_detail_retry_after'}
+                observed_at = _utc_observation_time()
+                result = _mss_response(card.url, detail, series_card=card)
+        except requests.RequestException:
+            return {**failure, 'reason': 'mss_detail_unavailable'}
+    if result.get('fetch_ok'):
+        return {'url': url, **result, 'observed_at': observed_at}
+    return {'url': url, **result}
+
+
 def _build_http_client(host: str):
     return http_client.build_http_client(host, curl_requests.Session, cloudscraper.create_scraper)
 
@@ -636,6 +676,8 @@ def _crawl_one_with_gate(
                         'price': '',
                         'reason': f'http_{response.status_code}',
                     }
+                if host.removeprefix('www.') == 'mysmokingshop.co.uk':
+                    return _mss_observation(url, response, scraper, host_gate)
                 html = response.text
                 headers = getattr(response, 'headers', None) or {}
                 mitigation = headers.get('cf-mitigated') or headers.get('CF-Mitigated')
@@ -645,21 +687,15 @@ def _crawl_one_with_gate(
                 verify_document = (not challenged and host.removeprefix('www.') in
                                    {'cgarsltd.co.uk', 'gqtobaccos.com'}
                                    and has_script_only_platform_reference(html))
-                is_mss = host.removeprefix('www.') == 'mysmokingshop.co.uk'
-                passive_mss = is_mss and not mitigation and mysmokingshop.has_passive_site_script(html)
-                mss_document = cache(lambda: BeautifulSoup(html, 'lxml')) if is_mss and len(html) >= 2000 else None
                 guard_reason = ('suspicious_page' if challenged else _html_guard_reason(
-                    html, script_only_platform_reference=verify_document or passive_mss, mss_document=mss_document))
+                    html, script_only_platform_reference=verify_document))
                 if guard_reason:
                     if guard_reason == 'suspicious_page':
                         _guard_diagnostics.record(url, html, header_challenge=challenged)
                     return {'url': url, 'fetch_ok': False, 'in_stock': False,
                             'price': '', 'reason': guard_reason}
                 observed_at = _utc_observation_time()
-                if is_mss:
-                    result = mysmokingshop.evaluate(url, response.url, html, passive_mss,
-                                                    soup=mss_document() if mss_document else None)
-                elif verify_document:
+                if verify_document:
                     result = STRATEGY_RUNTIME.evaluate(task, html, require_product_document=True)
                     if not result or not result.get('fetch_ok'):
                         _guard_diagnostics.record(url, html)

@@ -108,19 +108,31 @@ def _document_products(details):
     return products
 
 
-def _detail_result(soup, products, base, target, renamed_from=''):
+def _detail_result(soup, products, base, target, renamed_from='', series_card=None):
     failure = {'fetch_ok': False, 'in_stock': False, 'price': '',
                'reason': 'mss_product_identity_unconfirmed'}
     canonicals = soup.select('head link[rel~=canonical][href]')
     titles = soup.select('#product-product #content > h1')
     details = soup.select('#product-product #content .product-info #product')
-    if (len(canonicals) != 1 or len(titles) != 1 or len(details) != 1
-            or not urlsplit(canonicals[0]['href']).path
-            or _identity(urljoin(base, canonicals[0]['href'])) != target):
+    if len(canonicals) != 1 or len(titles) != 1 or len(details) != 1 or not urlsplit(canonicals[0]['href']).path:
         return failure
-
+    canonical = urljoin(base, canonicals[0]['href'])
     displayed_title = ' '.join(titles[0].stripped_strings)
     title = displayed_title.casefold().split()
+    if series_card:
+        served = urlsplit(series_card.url)
+        root_url = served._replace(path='/' + served.path.rsplit('/', 1)[-1]).geturl()
+        ids = details[0].select('input[name=product_id]')
+        if (canonical not in (series_card.url, root_url) or len(products) != 1
+                or series_card.title.casefold().split() != title
+                or len(ids) != 1 or ids[0].get('type', '').lower() != 'hidden'
+                or ids[0].get('value') != series_card.item_id
+                or any(n[key] != series_card.item_id for key in ('data-product-id', 'data-product_id')
+                       for n in details[0].select(f'[{key}]'))):
+            return failure
+        target = _identity(canonical)
+    if _identity(canonical) != target:
+        return failure
     weights = _pack_weights(target[1].rsplit('/', 1)[-1])
     if not weights or weights != _pack_weights(' '.join(title)) or details[0].select_one('[name^="option["]'):
         return failure
@@ -139,6 +151,7 @@ def _detail_result(soup, products, base, target, renamed_from=''):
         offer = product.get('offers')
         if (isinstance(offer, dict) and offer.get('@type') == 'Offer'
                 and isinstance(offer.get('url'), str) and _identity(offer['url']) == target
+                and (not series_card or offer['url'] == canonical)
                 and isinstance(product.get('name'), str)
                 and product['name'].replace('&amp;', '&').casefold().split() == title):
             offers.append(offer)
@@ -166,7 +179,10 @@ def _detail_result(soup, products, base, target, renamed_from=''):
     if (not price or offer.get('priceCurrency') != 'GBP' or not re.fullmatch(r'\d+(?:\.\d{1,2})?', amount)
             or Decimal(price[1].replace(',', '')) != Decimal(amount) or Decimal(amount) <= 0):
         return {**failure, 'reason': 'mss_price_unconfirmed'}
-    return {'fetch_ok': True, 'in_stock': stock, 'price': '£' + price[1].replace(',', '')}
+    displayed_price = '£' + price[1].replace(',', '')
+    if series_card and series_card.price != displayed_price:
+        return {**failure, 'reason': 'mss_price_unconfirmed'}
+    return {'fetch_ok': True, 'in_stock': stock, 'price': displayed_price}
 
 
 def guard_text(soup):
@@ -195,10 +211,12 @@ def _has_challenge_control(soup):
     return False
 
 
-def evaluate(url, document_url, html, passive, soup=None):
+def evaluate(url, document_url, html, passive, soup=None, series_card=None):
     failure = {'fetch_ok': False, 'in_stock': False, 'price': ''}
     target = _identity(document_url)
     variant = rattrays_series_variant(url, document_url)
+    if series_card and document_url != series_card.url:
+        return {**failure, 'reason': 'mss_product_identity_unconfirmed'}
     if not target or not (variant or is_canonical_product_url(url, document_url)):
         return {**failure, 'reason': 'mss_product_identity_unconfirmed'}
 
@@ -225,12 +243,12 @@ def evaluate(url, document_url, html, passive, soup=None):
     renamed_from = old_slug if old_slug.lower() != target[1].rsplit('/', 1)[-1].lower() else ''
     detail_page = soup.find(id='product-product')
     if detail_page:
-        result = _detail_result(soup, _document_products(detail_page), base, target, renamed_from)
+        result = _detail_result(soup, _document_products(detail_page), base, target, renamed_from, series_card)
         if result['fetch_ok']:
-            result['reason'] = confirmed
+            result['reason'] = 'mss_verified_series_detail' if series_card else confirmed
         return result
 
-    if renamed_from:
+    if renamed_from or series_card:
         return {**failure, 'reason': 'mss_product_identity_unconfirmed'}
     matches = [card for card in soup.select('.product-layout') if not card.select_one('.product-layout')
                and _is_target(card, base, target)]

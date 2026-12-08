@@ -1,6 +1,14 @@
 """Stock evidence confined to a matching pack in the shop's main series listing."""
 import re
+from typing import NamedTuple
 from urllib.parse import urljoin
+
+
+class SeriesDetail(NamedTuple):
+    url: str
+    item_id: str
+    title: str
+    price: str
 
 
 def _label(text):
@@ -59,17 +67,7 @@ def series_result(soup, base, document_url, variant, card_price):
     classes = set(card.get('class', ())) & {'in-stock', 'out-of-stock'}
     # Additional purchase controls or a separate availability label can contradict
     # the notification and sold-out button. Leave such layouts unconfirmed.
-    if card.select_one('.in-stock, .stock, .stock-status, .availability, [itemprop=availability]'):
-        return {**failure, 'reason': 'mss_stock_unconfirmed'}
-    for control in groups[0].select('button, input[type=submit], a[role=button], a.btn'):
-        labels = ' '.join((control.get_text(' ', strip=True), control.get('aria-label', ''),
-                           control.get('title', ''), control.get('value', '')))
-        if re.search(r'\b(?:add to (?:cart|basket)|buy now)\b', labels, re.I):
-            return {**failure, 'reason': 'mss_stock_unconfirmed'}
-    if (classes != {'out-of-stock'} or len(notify) != 1 or f'button-cistocknotify{item}' not in notify[0].get('class', ())
-            or notify[0].get_text(' ', strip=True).casefold() != 'notify me'
-            or len(cart) != 1 or any(label.casefold() not in ('outofstock', 'out of stock') for label in
-                                     (cart[0].get_text(' ', strip=True), cart[0].get('aria-label', '')))):
+    if card.select_one('.in-stock, .out-of-stock, .stock, .stock-status, .availability, [itemprop=availability], [data-stock], [data-availability]'):
         return {**failure, 'reason': 'mss_stock_unconfirmed'}
     if len(card.select('.price')) != 1 or not card.select_one(':scope > .product-thumb > .caption > .price'):
         return {**failure, 'reason': 'mss_price_unconfirmed'}
@@ -82,4 +80,26 @@ def series_result(soup, base, document_url, variant, card_price):
     price = card_price(card)
     if not price:
         return {**failure, 'reason': 'mss_price_unconfirmed'}
+    # A neutral purchase button only identifies where to read the product; it
+    # cannot establish stock. Keep explicit/ambiguous stock evidence on this page.
+    if (not classes and not notify and len(cart) == 1
+            and cart[0].get_text(' ', strip=True).casefold() == 'add to cart'
+            and cart[0].get('aria-label', '').casefold() == 'add to cart'):
+        controls = groups[0].select('button, a, input')
+        labels = ' '.join([card.get_text(' ', strip=True)] +
+                          [n.get('aria-label', '') + ' ' + n.get('title', '') for n in controls])
+        if re.search(r'\b(?:in ?stock|out ?of ?stock|sold out|notify me|pre.?order|unavailable)\b', labels, re.I):
+            return {**failure, 'reason': 'mss_stock_unconfirmed'}
+        name = card.select_one(':scope > .product-thumb > .caption > .name > a[href]')
+        return SeriesDetail(urljoin(base, name['href']), item, name.get_text(' ', strip=True), price)
+    for control in groups[0].select('button, input[type=submit], a[role=button], a.btn'):
+        labels = ' '.join((control.get_text(' ', strip=True), control.get('aria-label', ''),
+                           control.get('title', ''), control.get('value', '')))
+        if re.search(r'\b(?:add to (?:cart|basket)|buy now)\b', labels, re.I):
+            return {**failure, 'reason': 'mss_stock_unconfirmed'}
+    if (classes != {'out-of-stock'} or len(notify) != 1 or f'button-cistocknotify{item}' not in notify[0].get('class', ())
+            or notify[0].get_text(' ', strip=True).casefold() != 'notify me'
+            or len(cart) != 1 or any(label.casefold() not in ('outofstock', 'out of stock') for label in
+                                     (cart[0].get_text(' ', strip=True), cart[0].get('aria-label', '')))):
+        return {**failure, 'reason': 'mss_stock_unconfirmed'}
     return {'fetch_ok': True, 'in_stock': False, 'price': price, 'reason': 'mss_verified_series_pack'}
