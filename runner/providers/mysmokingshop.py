@@ -1,10 +1,13 @@
-"""Read inventory from the identified OpenCart card in an already delivered document."""
+"""Read inventory from the identified OpenCart product in an already delivered document."""
 
+import json
 import re
+from decimal import Decimal
 from urllib.parse import urljoin, urlsplit
 
 from bs4 import BeautifulSoup
 
+from runner.mss_access import is_canonical_product_url
 from runner.guard_diagnostics import PLATFORM_REFERENCE, has_script_only_platform_reference
 
 
@@ -83,10 +86,77 @@ def _card_stock(card):
     return None
 
 
+def _pack_weights(text):
+    return {Decimal(amount) for amount in re.findall(
+        r'(?<![a-z0-9])(\d+(?:\.\d+)?)\s*-?\s*(?:g|grams?)\b', text.casefold())}
+
+
+def _document_products(details):
+    wrapper = details.find_parent('div', class_='site-wrapper')
+    if not wrapper:
+        return []
+    products = []
+    for script in wrapper.find_all('script', type='application/ld+json', recursive=False):
+        try:
+            data = json.loads(script.string or '')
+        except (ValueError, RecursionError):
+            continue
+        if isinstance(data, dict) and data.get('@type') == 'Product':
+            products.append(data)
+    return products
+
+
+def _detail_result(soup, products, base, target):
+    failure = {'fetch_ok': False, 'in_stock': False, 'price': '',
+               'reason': 'mss_product_identity_unconfirmed'}
+    canonicals = soup.select('head link[rel~=canonical][href]')
+    titles = soup.select('#product-product #content > h1')
+    details = soup.select('#product-product #content .product-info #product')
+    if (len(canonicals) != 1 or len(titles) != 1 or len(details) != 1
+            or not urlsplit(canonicals[0]['href']).path
+            or _identity(urljoin(base, canonicals[0]['href'])) != target):
+        return failure
+
+    title = ' '.join(titles[0].stripped_strings).casefold().split()
+    weights = _pack_weights(target[1].rsplit('/', 1)[-1])
+    if not weights or weights != _pack_weights(' '.join(title)) or details[0].select_one('[name^="option["]'):
+        return failure
+    offers = []
+    for product in products:
+        offer = product.get('offers')
+        if (isinstance(offer, dict) and offer.get('@type') == 'Offer'
+                and isinstance(offer.get('url'), str) and _identity(offer['url']) == target
+                and isinstance(product.get('name'), str) and product['name'].casefold().split() == title):
+            offers.append(offer)
+    if len(offers) != 1:
+        return failure
+    offer = offers[0]
+
+    stocks = details[0].select('.product-price-group .product-stock')
+    availability = {'https://schema.org/InStock': ('in-stock', 'in stock', True),
+                    'https://schema.org/OutOfStock': ('out-of-stock', 'out of stock', False)}
+    evidence = availability.get(str(offer.get('availability')))
+    if len(stocks) != 1 or evidence is None:
+        return {**failure, 'reason': 'mss_stock_unconfirmed'}
+    css, label, stock = evidence
+    stock_text = ' '.join(stocks[0].stripped_strings).casefold().split()
+    classes = set(stocks[0].get('class', [])) & {'in-stock', 'out-of-stock'}
+    if classes != {css} or ' '.join(stock_text) != 'availability: ' + label:
+        return {**failure, 'reason': 'mss_stock_unconfirmed'}
+
+    prices = details[0].select('.product-price-group .product-price')
+    price = _PRICE.fullmatch(prices[0].get_text(strip=True)) if len(prices) == 1 else None
+    amount = str(offer.get('price', ''))
+    if (not price or offer.get('priceCurrency') != 'GBP' or not re.fullmatch(r'\d+(?:\.\d{1,2})?', amount)
+            or Decimal(price[1].replace(',', '')) != Decimal(amount) or Decimal(amount) <= 0):
+        return {**failure, 'reason': 'mss_price_unconfirmed'}
+    return {'fetch_ok': True, 'in_stock': stock, 'price': '£' + price[1].replace(',', '')}
+
+
 def evaluate(url, document_url, html, passive):
     failure = {'fetch_ok': False, 'in_stock': False, 'price': ''}
-    target = _identity(url)
-    if not target or _identity(document_url) != target:
+    target = _identity(document_url)
+    if not target or not is_canonical_product_url(url, document_url):
         return {**failure, 'reason': 'mss_product_identity_unconfirmed'}
 
     soup = BeautifulSoup(html, 'lxml')
@@ -94,12 +164,22 @@ def evaluate(url, document_url, html, passive):
     base = urljoin(document_url, base_tag['href']) if base_tag else document_url
     if soup.select_one('form#challenge-form, .cf-turnstile, .g-recaptcha, [name=cf-turnstile-response]'):
         return {**failure, 'reason': 'suspicious_page'}
-    for element in reversed(soup.select('script, style, template, noscript, [hidden], [aria-hidden="true" i], '
+    for element in reversed(soup.find_all(['template', 'noscript', 'style'])):
+        element.decompose()
+    for element in reversed(soup.select('[hidden], [aria-hidden="true" i], '
                                         '.d-none, .hidden, .visually-hidden, .sr-only')):
         element.decompose()
     for element in reversed(soup.select('[style]')):
         if _HIDDEN_STYLE.search(element['style']):
             element.decompose()
+    confirmed = 'mss_verified_product_with_site_script' if passive else 'mss_verified_product'
+    detail_page = soup.find(id='product-product')
+    if detail_page:
+        result = _detail_result(soup, _document_products(detail_page), base, target)
+        if result['fetch_ok']:
+            result['reason'] = confirmed
+        return result
+
     matches = [card for card in soup.select('.product-layout') if not card.select_one('.product-layout')
                and _is_target(card, base, target)]
     if len(matches) != 1:
@@ -112,4 +192,4 @@ def evaluate(url, document_url, html, passive):
     if not price:
         return {**failure, 'reason': 'mss_price_unconfirmed'}
     return {'fetch_ok': True, 'in_stock': stock, 'price': price,
-            'reason': 'mss_verified_product_with_site_script' if passive else 'mss_verified_product'}
+            'reason': confirmed}

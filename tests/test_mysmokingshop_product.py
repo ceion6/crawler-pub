@@ -12,11 +12,11 @@ CARD = '''<div class="product-layout"><h4><a href="/catalog/test-item?size=50">I
 OTHER = CARD.replace('test-item', 'similar-item').replace('24.79', '99.99')
 
 
-def fetch(markup, *, headers=None, final_url=URL):
+def fetch(markup, *, headers=None, final_url=URL, source_url=URL):
     response = Mock(status_code=200, url=final_url, text=markup + ' ' * 2300, headers=headers or {})
     with patch.object(main, '_build_http_client', return_value=Mock()), \
             patch.object(main, '_request_once', return_value=response) as get:
-        result = main.crawl_one({'url': URL})
+        result = main.crawl_one({'url': source_url})
     assert get.call_count == 1
     return result
 
@@ -73,4 +73,65 @@ def test_challenge_or_unknown_platform_references_stay_rejected(markup, headers)
 
 def test_product_redirect_cannot_change_variant_or_site():
     result = fetch(CARD + PASSIVE, final_url=URL.replace('size=50', 'size=200'))
+    assert not result['fetch_ok'] and result['reason'] == 'mss_product_identity_unconfirmed'
+
+
+DETAIL_URL = 'https://mysmokingshop.co.uk/example-mixture-50g-tin'
+LEGACY_URL = DETAIL_URL.replace('.uk/', '.uk/buy-pipe-tobacco-mysmokingshop/')
+DETAIL = '''<html><head><link rel="canonical" href="https://mysmokingshop.co.uk/example-mixture-50g-tin"></head>
+    <body><div class="site-wrapper"><div id="product-product"><div id="content"><h1>Example Mixture 50g Tin</h1>
+    <div class="product-info"><div id="product"><div class="product-price-group">
+    <div class="product-price">£24.99</div><li class="product-stock in-stock">
+    <b>Availability:</b> <span>In Stock</span></li></div></div></div></div></div>
+    <script type="application/ld+json">{"@type":"Product","name":"Example Mixture 50g Tin",
+    "offers":{"@type":"Offer","url":"https://mysmokingshop.co.uk/example-mixture-50g-tin",
+    "priceCurrency":"GBP","price":"24.99","availability":"https://schema.org/InStock"}}</script></div></body></html>'''
+
+
+def test_merchant_relocation_verifies_only_main_offer_and_visible_product():
+    unrelated = DETAIL[DETAIL.index('<script'):DETAIL.index('</script>') + len('</script>')].replace('50g', '500g')
+    result = fetch(DETAIL.replace('</script>', '</script>' + unrelated + OTHER + PASSIVE),
+                   source_url=LEGACY_URL, final_url=DETAIL_URL)
+    assert result['fetch_ok'] and result['in_stock'] and result['price'] == '£24.99'
+    assert result['observed_at'] == result['price_observed_at']
+
+
+def test_matching_detail_can_confirm_explicit_unavailability():
+    markup = DETAIL.replace('in-stock', 'out-of-stock').replace('In Stock', 'Out Of Stock').replace(
+        'schema.org/InStock', 'schema.org/OutOfStock')
+    result = fetch(markup, source_url=LEGACY_URL, final_url=DETAIL_URL)
+    assert result['fetch_ok'] and not result['in_stock'] and result['price'] == '£24.99'
+
+
+@pytest.mark.parametrize('before,after,reason', [
+    ('rel="canonical"', 'rel="alternate"', 'mss_product_identity_unconfirmed'),
+    ('"url":"https://', '"url":"https://other.test/', 'mss_product_identity_unconfirmed'),
+    ('"name":"Example', '"name":"Similar', 'mss_product_identity_unconfirmed'),
+    ('50g Tin', '100g Tin', 'mss_product_identity_unconfirmed'),
+    ('id="product"', 'hidden id="product"', 'mss_product_identity_unconfirmed'),
+    ('class="product-price-group"', 'class="product-price-group"><select name="option[pack]"></select></div><div class="product-price-group"',
+     'mss_product_identity_unconfirmed'),
+    ('schema.org/InStock', 'schema.org/PreOrder', 'mss_stock_unconfirmed'),
+    ('>In Stock<', '>Out Of Stock<', 'mss_stock_unconfirmed'),
+    ('product-stock in-stock', 'product-stock in-stock out-of-stock', 'mss_stock_unconfirmed'),
+    ('£24.99', '£23.00', 'mss_price_unconfirmed'),
+    ('"GBP"', '"USD"', 'mss_price_unconfirmed'),
+])
+def test_incomplete_or_conflicting_main_product_cannot_report_stock(before, after, reason):
+    markup = DETAIL.replace(before, after)
+    result = fetch(markup, source_url=LEGACY_URL, final_url=DETAIL_URL)
+    assert not result['fetch_ok'] and result['reason'] == reason and result['price'] == ''
+
+
+def test_migrated_page_cannot_inherit_another_variant():
+    result = fetch(DETAIL, source_url=LEGACY_URL + '?size=50', final_url=DETAIL_URL)
+    assert result['reason'] == 'mss_product_identity_unconfirmed' and not result['fetch_ok']
+
+@pytest.mark.parametrize('wrapper', ['<template>{}</template>', '<div class="related-products">{}</div>',
+                                     '<div hidden>{}</div>'])
+def test_template_or_recommendation_cannot_supply_main_product_schema(wrapper):
+    start = DETAIL.index('<script')
+    end = DETAIL.index('</script>') + len('</script>')
+    markup = DETAIL[:start] + wrapper.format(DETAIL[start:end]) + DETAIL[end:]
+    result = fetch(markup, source_url=LEGACY_URL, final_url=DETAIL_URL)
     assert not result['fetch_ok'] and result['reason'] == 'mss_product_identity_unconfirmed'

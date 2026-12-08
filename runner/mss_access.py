@@ -1,17 +1,21 @@
 """Ordinary, policy-checked HTTP access for MySmokingShop."""
 from datetime import datetime, timezone
+import re
 import threading
 import time
-from urllib.parse import urljoin, urlsplit
+from urllib.parse import urldefrag, urljoin, urlsplit
 
 from protego import Protego
 import requests
+
+from runner.guard_diagnostics import RAW_CHALLENGE_MARKERS
 
 BOT = 'YoudouInventoryBot'
 USER_AGENT = BOT + '/1.0 (+https://youdou.shop/)'
 _ORIGINS = {}
 _ORIGINS_LOCK = threading.Lock()
 _MAX_ROBOTS_BYTES = 1024 * 1024
+_REDIRECT_CODES = (301, 302, 303, 307, 308)
 
 
 class SourcePolicyError(Exception):
@@ -54,7 +58,7 @@ def _read_robots(session, origin, gate):
         with _get(session, url, gate, robots=True) as response:
             if response.headers.get('cf-mitigated', '').lower() == 'challenge':
                 raise SourcePolicyError('robots_challenge')
-            if response.status_code in (301, 302, 303, 307, 308):
+            if response.status_code in _REDIRECT_CODES:
                 location = response.headers.get('Location')
                 if not location:
                     raise SourcePolicyError('robots_redirect_invalid')
@@ -154,7 +158,7 @@ def _source_origin(url):
     return None
 
 
-def get_product(session, url, gate):
+def _get_permitted_product(session, url, gate):
     origin = _source_origin(url)
     if not origin:
         raise SourcePolicyError('invalid_source_origin')
@@ -163,3 +167,64 @@ def get_product(session, url, gate):
             _ORIGINS[origin] = _OriginPolicy()
         policy = _ORIGINS[origin]
     return policy.check(session, origin, url, gate)
+
+
+def is_canonical_product_url(source, target):
+    """Keep the exact variant, allowing the shop's observed legacy category removal."""
+    if not _source_origin(source) or not _source_origin(target):
+        return False
+    before, after = urlsplit(source), urlsplit(target)
+    old_path, new_path = before.path.removesuffix('/'), after.path.removesuffix('/')
+    if not old_path or before.query != after.query:
+        return False
+    if old_path == new_path:
+        return True
+    # The site redirects its former two-part product address to exactly the
+    # same packaged product slug at the root. Do not guess renamed slugs.
+    return (old_path == '/buy-pipe-tobacco-mysmokingshop' + new_path and
+            re.fullmatch(r'/[A-Za-z0-9][A-Za-z0-9._~-]*', new_path) is not None)
+
+
+def _canonical_redirect(url, response):
+    body = response.text.casefold()
+    if (response.headers.get('cf-mitigated', '').casefold() == 'challenge'
+            or any(marker in body for marker, _ in RAW_CHALLENGE_MARKERS)
+            or any(marker in body for marker in ('just a moment', 'checking your browser', 'captcha',
+                                                 'challenge-form', 'cf-turnstile', 'verification required'))):
+        raise SourcePolicyError('suspicious_page')
+    location = response.headers.get('Location')
+    if not location:
+        raise SourcePolicyError('mss_redirect_invalid')
+    try:
+        target = urldefrag(urljoin(url, location)).url
+        after = urlsplit(target)
+    except ValueError:
+        raise SourcePolicyError('mss_redirect_invalid') from None
+    if not _source_origin(target):
+        raise SourcePolicyError('mss_redirect_origin')
+    path = after.path.strip('/').casefold()
+    if not path or (path == 'index.php' and not after.query):
+        raise SourcePolicyError('mss_redirect_home')
+    if (path.startswith('cdn-cgi/challenge-platform/') or
+            path in ('captcha', 'challenge', 'age-check', 'age-verification', 'verify-age')):
+        raise SourcePolicyError('mss_redirect_verification')
+    if path in ('access-denied', 'forbidden'):
+        raise SourcePolicyError('mss_redirect_denied')
+    if not is_canonical_product_url(url, target):
+        raise SourcePolicyError('mss_redirect_product_changed')
+    return target
+
+
+def get_product(session, url, gate):
+    current = urldefrag(url).url
+    visited = set()
+    for _ in range(6):
+        if current in visited:
+            raise SourcePolicyError('mss_redirect_loop')
+        visited.add(current)
+        response = _get_permitted_product(session, current, gate)
+        if response.status_code not in _REDIRECT_CODES:
+            return response
+        with response:
+            current = _canonical_redirect(current, response)
+    raise SourcePolicyError('mss_redirect_limit')

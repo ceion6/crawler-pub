@@ -123,3 +123,78 @@ def test_robots_redirect_loop_is_bounded_and_cached():
         with pytest.raises(mss_access.SourcePolicyError, match='robots_redirect_limit'):
             mss_access.get_product(session, URL, None)
     assert session.get.call_count == 6
+
+
+def test_permitted_canonical_redirect_uses_destination_policy_and_original_product_identity():
+    url = URL + '?size=50'
+    dest = url.replace('https://', 'https://www.').replace('?', '/?')
+    session = Mock()
+    card = (f'<div class="product-layout"><h4><a href="{dest}">Item</a></h4>'
+            '<span class="price">£12.34</span><button>Add to basket</button></div>' + ' ' * 2200)
+    product = reply(200, card)
+    product.encoding = 'utf-8'
+    product.url = dest
+    session.get.side_effect = [reply(404), reply(301, Location=dest), reply(200, 'User-agent: *\nAllow: /'), product]
+    gate = Mock()
+    with patch.object(main, '_build_http_client', return_value=session):
+        result = main.crawl_one({'url': url}, host_gates={'mysmokingshop.co.uk': gate})
+    assert result['fetch_ok'] and result['in_stock'] and result['price'] == '£12.34' and result['url'] == url
+    assert [c.args[0] for c in session.get.call_args_list] == [ROBOTS, url, ROBOTS.replace('https://', 'https://www.'), dest]
+    assert gate.acquire.call_count == gate.release.call_count == 4
+
+
+@pytest.mark.parametrize('target,body,headers,reason', [
+    ('https://other.invalid/product/example', '', {}, 'mss_redirect_origin'),
+    ('http://mysmokingshop.co.uk/product/example', '', {}, 'mss_redirect_origin'),
+    ('https://user@mysmokingshop.co.uk/product/example', '', {}, 'mss_redirect_origin'),
+    ('/', '', {}, 'mss_redirect_home'),
+    ('/catalog/another-item', '', {}, 'mss_redirect_product_changed'),
+    ('?size=100', '', {}, 'mss_redirect_product_changed'),
+    ('/age-verification', '', {}, 'mss_redirect_verification'),
+    ('/access-denied', '', {}, 'mss_redirect_denied'),
+    (URL + '/', '', {'cf-mitigated': 'challenge'}, 'suspicious_page'),
+    (URL + '/', 'Please verify you are human', {}, 'suspicious_page'),
+    ('#self', '', {}, 'mss_redirect_loop'),
+    ('', '', {}, 'mss_redirect_invalid'),
+])
+def test_product_redirect_rejections_do_not_contact_destination(target, body, headers, reason):
+    session = Mock()
+    session.get.side_effect = [reply(404), reply(302, body, Location=target, **headers)]
+    with pytest.raises(mss_access.SourcePolicyError, match=reason):
+        mss_access.get_product(session, URL, None)
+    assert [c.args[0] for c in session.get.call_args_list] == [ROBOTS, URL]
+
+
+def test_new_origin_disallow_stops_before_getting_redirect_target():
+    session = Mock()
+    dest = URL.replace('https://', 'https://www.')
+    session.get.side_effect = [reply(404), reply(301, Location=dest), reply(200, 'User-agent: *\nDisallow: /product/')]
+    with pytest.raises(mss_access.SourcePolicyError, match='robots_disallowed'):
+        mss_access.get_product(session, URL, None)
+    assert [c.args[0] for c in session.get.call_args_list] == [ROBOTS, URL, ROBOTS.replace('https://', 'https://www.')]
+
+
+def test_same_origin_relative_product_redirect_reuses_policy_and_detects_loop():
+    session = Mock()
+    session.get.side_effect = [reply(404), reply(301, Location='example/'), reply(301, Location=URL)]
+    with pytest.raises(mss_access.SourcePolicyError, match='mss_redirect_loop'):
+        mss_access.get_product(session, URL, None)
+    assert [c.args[0] for c in session.get.call_args_list] == [ROBOTS, URL, URL + '/']
+
+
+def test_legacy_shop_category_redirect_keeps_exact_pack_slug_and_query():
+    origin = 'https://www.mysmokingshop.co.uk'
+    item = '/test-product-50g-tin'
+    url = origin + '/buy-pipe-tobacco-mysmokingshop' + item + '?variant=1'
+    dest = origin + item + '/?variant=1'
+    session = Mock()
+    product = reply(200, '<html></html>')
+    product.url = dest
+    session.get.side_effect = [reply(404), reply(301, Location=dest), product]
+    assert mss_access.get_product(session, url, None).url == dest
+    assert mss_access.is_canonical_product_url(url, dest)
+    for wrong in (dest.replace('50g', '100g'), dest.replace('variant=1', 'variant=2'),
+                  dest.replace('test-product', 'other-product'), dest.replace(item, '/items' + item)):
+        assert not mss_access.is_canonical_product_url(url, wrong)
+    assert not mss_access.is_canonical_product_url(url.replace('buy-pipe-tobacco-mysmokingshop', 'other'), dest)
+    assert not mss_access.is_canonical_product_url(dest, url)

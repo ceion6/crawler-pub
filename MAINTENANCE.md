@@ -40,6 +40,13 @@ Task pulls use URL cursors when the first response includes a cursor field.
 The whole run uses offsets if the first response comes from an older server.
 An established cursor must keep advancing until the final page.
 
+MySmokingShop checks its published robots rules before requesting products.
+For a 301, check where the merchant sends the original listing. An unchanged
+product slug and variant can identify a move out of the old category. A new
+pack size or ambiguous destination needs independent product evidence.
+Check the target product's own stock and GBP price. A failed lookup keeps
+the last confirmed observation and its time.
+
 4N, 70, HH and TL use their public tobacco collection feeds. Threads share
 one load per catalog endpoint and locale. Different catalogs can load in
 parallel. Catalog failures are cached for the run. Requested variant IDs
