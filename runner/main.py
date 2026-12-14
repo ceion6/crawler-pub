@@ -543,6 +543,8 @@ def crawl_one(
     hostname = (urlparse(url).hostname or '').rstrip('.')
     if hostname == 'dreamingpipes.com' or hostname.endswith('.dreamingpipes.com'):
         return _build_skip_result(url, 'source_permission_paused')
+    if hostname in PIPEUNCLE_HOSTS and os.getenv('MONITOR_PIPEUNCLE_PAUSED', '').strip().lower() == 'true':
+        return _build_skip_result(url, 'pipeuncle_source_unavailable_paused')
 
     host = _normalize_host(url)
     gate = host_gates.get(host) if host_gates else None
@@ -999,6 +1001,10 @@ def _check_run_health(totals: Dict[str, int], reason_counts: Counter,
         if counts['failed'] and not counts['ok']:
             print(f'::warning::No successful fetches for {host}; failed={counts["failed"]}, '
                   f'cooldown={counts["cooldown"]}.')
+    paused_pipeuncle = reason_counts.get('pipeuncle_source_unavailable_paused', 0)
+    if paused_pipeuncle:
+        print(f'::warning::PipeUncle source paused; {paused_pipeuncle} listings not fetched or reported. '
+              'Last confirmed observations are retained; verify authorized source before enabling.')
     if failed:
         print(f'::warning::Crawler failed {failed}/{reported} fetches ({failure_rate:.1%}); inspect the crawl summary.')
     data_errors = sum(count for reason, count in reason_counts.items() if reason.startswith('task_data_error:'))

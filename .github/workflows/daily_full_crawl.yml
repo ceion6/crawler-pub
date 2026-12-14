@@ -80,5 +80,6 @@ jobs:
           MONITOR_REFRESH_ON_FIRST_PULL: ${{ (github.event_name == 'schedule' || inputs.shard != 'all' || matrix.shard == 0) && 'true' || 'false' }}
           MONITOR_SHARD_TOTAL: '3'
           MONITOR_SHARD_INDEX: ${{ matrix.shard }}
+          MONITOR_PIPEUNCLE_PAUSED: ${{ vars.MONITOR_PIPEUNCLE_PAUSED || 'true' }}
           MAX_WORKERS: 12
         run: python -m runner.main

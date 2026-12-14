@@ -72,6 +72,16 @@ every affected listing is still reported as a failed fetch, and a new process
 probes again. Product-missing JSON responses do not stop other products.
 404s require checking whether the listing was removed or renamed. Neither
 condition should be converted into a successful stock result.
+As of 2026-12-15 the legacy PipeUncle API returned HTTP 404 across all three
+catalog shards and subscription tasks. Both scheduled workflows default to
+`MONITOR_PIPEUNCLE_PAUSED=true` until an authorized, compatible source is verified.
+Paused listings are explicitly counted as `pipeuncle_source_unavailable_paused`,
+are not fetched or reported, and retain their last confirmed observations.
+A workflow warning and summary expose this loss of coverage even if the run
+passes the existing health threshold. Only set the repository Actions variable
+`MONITOR_PIPEUNCLE_PAUSED` to `false` after validating authorized access and
+product identity, stock and price semantics. This is containment, not restored
+PipeUncle coverage.
 
 The generic parser requires explicit, consistent stock markers. Missing or
 conflicting markers produce failed observations and preserve the last
