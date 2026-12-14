@@ -46,8 +46,8 @@ class SourcePermissionTests(unittest.TestCase):
                   {'url': 'https://PIPEUNCLE.COM.:443/detail/goods?id=2'}]
         other = {'url': 'https://pipeuncle.com.example.test/fixture'}
         observed = {'url': other['url'], 'fetch_ok': True, 'in_stock': False}
-        with patch.dict(os.environ, {'MONITOR_PIPEUNCLE_PAUSED': 'true'}), \\
-                patch.object(main, '_crawl_one_with_gate', return_value=observed) as fetch, \\
+        with patch.dict(os.environ, {'MONITOR_PIPEUNCLE_PAUSED': 'true'}), \
+                patch.object(main, '_crawl_one_with_gate', return_value=observed) as fetch, \
                 patch.object(main, 'report_results', return_value={'updated': 1}) as report:
             totals = main._process_task_page('sample-run', 'low', config, 0, 0, paused + [other])
         fetch.assert_called_once()
@@ -61,7 +61,7 @@ class SourcePermissionTests(unittest.TestCase):
     def test_pipeuncle_pause_can_be_reversed_explicitly(self):
         task = {'url': 'https://www.pipeuncle.com/detail/goods?id=1'}
         observed = {'url': task['url'], 'fetch_ok': False, 'reason': 'pipeuncle_http_404'}
-        with patch.dict(os.environ, {'MONITOR_PIPEUNCLE_PAUSED': 'false'}), \\
+        with patch.dict(os.environ, {'MONITOR_PIPEUNCLE_PAUSED': 'false'}), \
                 patch.object(main, '_crawl_one_with_gate', return_value=observed) as fetch:
             result = main.crawl_one(task)
         fetch.assert_called_once()
